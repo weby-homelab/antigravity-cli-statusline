@@ -395,39 +395,66 @@ if ! [[ "$TP_5H_RESET" =~ ^[0-9]+$ ]]; then TP_5H_RESET="-1"; fi
 if ! [[ "$TP_WK_RESET" =~ ^[0-9]+$ ]]; then TP_WK_RESET="-1"; fi
 
 
+CACHE_DIR="${STATUSLINE_CACHE_DIR:-/tmp}"
+CACHE_DIR="${CACHE_DIR%/}"
+CACHE_DIR="${CACHE_DIR:-/}"
+CACHE_UID="${UID:-$(id -u 2>/dev/null || echo 0)}"
+
+_write_cache_atomic() {
+  local cache_file="$1"
+  local content="$2"
+  local tmp_file
+  tmp_file=$(mktemp "${cache_file}.tmp.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s' "$content" > "$tmp_file" 2>/dev/null; then
+    mv -f "$tmp_file" "$cache_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null || true
+  else
+    rm -f "$tmp_file" 2>/dev/null || true
+  fi
+}
+
 _tick_countdown() {
   local val="$1"
   local cache_file="$2"
-  local now; now=$(date +%s)
+  local now; now=$(date +%s 2>/dev/null || echo "")
+  local int_re='^[0-9]{1,18}$'
 
-  if [ -z "$val" ] || [ "$val" -le 0 ] 2>/dev/null; then
+  if ! [[ "$val" =~ $int_re ]] || [ "$(( 10#$val ))" -le 0 ]; then
     rm -f "$cache_file" 2>/dev/null || true
     echo "-1"
     return
   fi
 
-  if [ -f "$cache_file" ]; then
-    local cached; cached=$(< "$cache_file") 2>/dev/null || cached=""
-    local orig_val="${cached%%:*}"
-    local orig_time="${cached##*:}"
-    orig_val=${orig_val:-0}
-    orig_time=${orig_time:-0}
-
-    local elapsed=$(( now - orig_time ))
-    local live=$(( orig_val - elapsed ))
-    local drift=$(( val - orig_val ))
-    if [ "$drift" -lt 0 ]; then drift=$(( -drift )); fi
-
-    if [ "$drift" -gt 120 ] || [ "$live" -le 0 ]; then
-      echo "${val}:${now}" > "$cache_file" 2>/dev/null || true
-      echo "$val"
-    else
-      echo "$live"
-    fi
-  else
-    echo "${val}:${now}" > "$cache_file" 2>/dev/null || true
-    echo "$val"
+  local val_num=$(( 10#$val ))
+  if ! [[ "$now" =~ $int_re ]]; then
+    echo "$val_num"
+    return
   fi
+  local now_num=$(( 10#$now ))
+
+  if [ -f "$cache_file" ]; then
+    local cached=""
+    cached=$(< "$cache_file") 2>/dev/null || cached=""
+    local cache_re='^([0-9]{1,18}):([0-9]{1,18})$'
+    if [[ "$cached" =~ $cache_re ]]; then
+      local orig_val=$(( 10#${BASH_REMATCH[1]} ))
+      local orig_time=$(( 10#${BASH_REMATCH[2]} ))
+      local elapsed=$(( now_num - orig_time ))
+      local live=$(( orig_val - elapsed ))
+      local drift=$(( val_num - orig_val ))
+      if [ "$drift" -lt 0 ]; then drift=$(( -drift )); fi
+
+      if [ "$elapsed" -lt 0 ] || [ "$drift" -gt 120 ] || [ "$live" -le 0 ]; then
+        _write_cache_atomic "$cache_file" "${val_num}:${now_num}"$'\n'
+        echo "$val_num"
+      else
+        echo "$live"
+      fi
+      return
+    fi
+  fi
+
+  _write_cache_atomic "$cache_file" "${val_num}:${now_num}"$'\n'
+  echo "$val_num"
 }
 
 # Set dynamic width boundaries
@@ -847,19 +874,19 @@ if [ "$SHOW_POWER" = "true" ]; then
       AC_CONNECTED=1
     fi
   elif command -v pmset &>/dev/null; then
-    cache_file="/tmp/agy_pmset_cache_${UID:-$(id -u)}"
+    cache_file="${CACHE_DIR}/agy_pmset_cache_${CACHE_UID}"
     pmset_out=""
     now=$(date +%s 2>/dev/null || echo 0)
     if [ -f "$cache_file" ]; then
       cache_mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || echo 0)
-      if [ $(( now - cache_mtime )) -le 15 ]; then
+      if [[ "$now" =~ ^[0-9]+$ ]] && [[ "$cache_mtime" =~ ^[0-9]+$ ]] && [ $(( 10#$now - 10#$cache_mtime )) -le 15 ]; then
         pmset_out=$(cat "$cache_file" 2>/dev/null || echo "")
       fi
     fi
     if [ -z "$pmset_out" ]; then
       pmset_out=$(pmset -g batt 2>/dev/null || echo "")
       if [ -n "$pmset_out" ]; then
-        printf '%s' "$pmset_out" > "$cache_file" 2>/dev/null || true
+        _write_cache_atomic "$cache_file" "$pmset_out"
       fi
     fi
     if [ -z "$pmset_out" ] || echo "$pmset_out" | grep -q -i "No battery"; then
@@ -1070,13 +1097,16 @@ if [ "$SHOW_QUOTA" = "true" ]; then
       ;;
   esac
 
+  Q_POOL=""
   if [ "$IS_3P" = true ]; then
     if { [ -n "$TP_5H" ] && [ "$TP_5H" != "-1" ]; } || { [ -n "$TP_WK" ] && [ "$TP_WK" != "-1" ]; }; then
+      Q_POOL="3p"
       Q_5H="$TP_5H"
       Q_WK="$TP_WK"
       Q_5H_R="$TP_5H_RESET"
       Q_WK_R="$TP_WK_RESET"
     elif { [ -n "$GEMINI_5H" ] && [ "$GEMINI_5H" != "-1" ]; } || { [ -n "$GEMINI_WK" ] && [ "$GEMINI_WK" != "-1" ]; }; then
+      Q_POOL="gemini"
       Q_5H="$GEMINI_5H"
       Q_WK="$GEMINI_WK"
       Q_5H_R="$GEMINI_5H_RESET"
@@ -1089,11 +1119,13 @@ if [ "$SHOW_QUOTA" = "true" ]; then
     fi
   else
     if { [ -n "$GEMINI_5H" ] && [ "$GEMINI_5H" != "-1" ]; } || { [ -n "$GEMINI_WK" ] && [ "$GEMINI_WK" != "-1" ]; }; then
+      Q_POOL="gemini"
       Q_5H="$GEMINI_5H"
       Q_WK="$GEMINI_WK"
       Q_5H_R="$GEMINI_5H_RESET"
       Q_WK_R="$GEMINI_WK_RESET"
     elif { [ -n "$TP_5H" ] && [ "$TP_5H" != "-1" ]; } || { [ -n "$TP_WK" ] && [ "$TP_WK" != "-1" ]; }; then
+      Q_POOL="3p"
       Q_5H="$TP_5H"
       Q_WK="$TP_WK"
       Q_5H_R="$TP_5H_RESET"
@@ -1108,10 +1140,10 @@ if [ "$SHOW_QUOTA" = "true" ]; then
 
 
   if [ "${Q_5H_R:- -1}" -gt 0 ] 2>/dev/null; then
-    Q_5H_R=$(_tick_countdown "$Q_5H_R" "/tmp/agy_quota_5h_reset")
+    Q_5H_R=$(_tick_countdown "$Q_5H_R" "${CACHE_DIR}/agy_quota_${Q_POOL:-default}_5h_reset_${CACHE_UID}")
   fi
   if [ "${Q_WK_R:- -1}" -gt 0 ] 2>/dev/null; then
-    Q_WK_R=$(_tick_countdown "$Q_WK_R" "/tmp/agy_quota_wk_reset")
+    Q_WK_R=$(_tick_countdown "$Q_WK_R" "${CACHE_DIR}/agy_quota_${Q_POOL:-default}_wk_reset_${CACHE_UID}")
   fi
 
   if { [ -n "$Q_5H" ] && [ "$Q_5H" != "-1" ]; } || { [ -n "$Q_WK" ] && [ "$Q_WK" != "-1" ]; }; then
