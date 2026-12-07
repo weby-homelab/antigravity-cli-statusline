@@ -185,31 +185,115 @@ run_with_timeout() {
   return $target_res
 }
 
-# Pure-bash stdin read with a 1s deadline on Bash 4+ avoids spawning
-# readlink+timeout+cat on every refresh while still bounding stalled pipes/FIFOs.
-# Fall back to run_with_timeout on Bash 3.2 (macOS) where read -t on pipes has quirks.
-INPUT_JSON=""
-if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
-  IFS= read -r -d '' -t 1 INPUT_JSON || true
-else
-  INPUT_JSON=$(run_with_timeout 1 cat 2>/dev/null || true)
-fi
-if [ -z "${INPUT_JSON//[[:space:]]/}" ]; then
-  my_in=$(readlink /proc/self/fd/0 2>/dev/null || true)
-  exec 0</dev/null
-  # If stdin timed out on a pipe, unblock upstream pipeline sibling
-  if [[ "$my_in" =~ ^pipe: ]]; then
-    children_list=""
-    if [ -r "/proc/$PPID/task/$PPID/children" ]; then
-      IFS= read -r children_list < "/proc/$PPID/task/$PPID/children" || true
-    fi
-    for cpid in $children_list; do
-      if [ "$cpid" != "$$" ] && [ "$(readlink "/proc/$cpid/fd/1" 2>/dev/null)" = "$my_in" ]; then
-        kill "$cpid" 2>/dev/null || true
-      fi
-    done
+# ─── Parse & Sanitize JSON directly from stdin (Single jq pass) ─────────────
+# Feed stdin directly into `run_with_timeout 1 jq` instead of buffering into a
+# bash variable. On large payloads (hundreds of KB), bash byte-by-byte `read`
+# and `${var//...}` scans can burn multiple seconds of CPU and exceed the CLI's
+# 5s timeout, whereas `jq` streams multi-MB JSON in milliseconds.
+_ESC=$'\033'
+_ANSI_RE="${_ESC}"'\[[0-9;]*[a-zA-Z]'
+
+sanitize_var() {
+  local _sv_name="$1"
+  local _sv_s="${!_sv_name}"
+  [ -z "$_sv_s" ] && return 0
+  if [[ "$_sv_s" != *[[:cntrl:]]* ]]; then
+    return 0
   fi
-  INPUT_JSON="{}"
+  while [[ "$_sv_s" =~ $_ANSI_RE ]]; do
+    local _sv_m="${BASH_REMATCH[0]}"
+    _sv_s="${_sv_s//"$_sv_m"/}"
+  done
+  _sv_s="${_sv_s//[[:cntrl:]]/}"
+  printf -v "$_sv_name" '%s' "$_sv_s"
+}
+
+JQ_FILTER='
+  def san: tostring | gsub("\u001b\\[[0-9;]*[a-zA-Z]"; "") | gsub("[[:cntrl:]]"; "");
+  ((.agent_state // "idle") | san),
+  ((.vim.mode // "") | san),
+  (if (.context_window.used_percentage | type == "number") then .context_window.used_percentage else 0 end),
+  ((.vcs.branch // "") | san),
+  (.vcs.dirty // false),
+  ((.vcs.type // "") | san),
+  ((.vcs.client // "") | san),
+  (.sandbox.enabled // false),
+  (.sandbox.allow_network // false),
+  (.artifact_count // 0),
+  (if .subagents | type == "array" then (.subagents | length) else 0 end),
+  (.task_count // 0),
+  ((.model.id // "") | san),
+  ((.model.display_name // "") | san),
+  (.terminal_width // 80),
+  ((.cwd // "") | san),
+  ((.conversation_id // "") | san),
+  ((.product // "") | san),
+  (if (.context_window.total_input_tokens | type == "number") then .context_window.total_input_tokens else 0 end),
+  (if (.context_window.total_output_tokens | type == "number") then .context_window.total_output_tokens else 0 end),
+  (if (.context_window.context_window_size | type == "number") then .context_window.context_window_size else 0 end),
+  (if (.context_window.used_percentage | type == "number") and .context_window.used_percentage > 0 and
+       (.context_window.context_window_size | type == "number") and .context_window.context_window_size > 0 then
+    ((.context_window.used_percentage * .context_window.context_window_size / 100) | round)
+  elif (.context_window.total_tokens | type == "number") and .context_window.total_tokens > 0 then
+    .context_window.total_tokens
+  elif (.context_window.total_input_tokens | type == "number") and .context_window.total_input_tokens > 0 then
+    .context_window.total_input_tokens
+  else
+    ((if (.context_window.total_input_tokens | type == "number") then .context_window.total_input_tokens else 0 end) +
+     (if (.context_window.total_output_tokens | type == "number") then .context_window.total_output_tokens else 0 end))
+  end),
+  (.context_window.remaining_percentage // 100),
+  (if .quota["gemini-5h"].remaining_fraction != null then ((.quota["gemini-5h"].remaining_fraction * 1000 | round) / 10) else -1 end),
+  (if .quota["gemini-weekly"].remaining_fraction != null then ((.quota["gemini-weekly"].remaining_fraction * 1000 | round) / 10) else -1 end),
+  (if .quota["3p-5h"].remaining_fraction != null then ((.quota["3p-5h"].remaining_fraction * 1000 | round) / 10) else -1 end),
+  (if .quota["3p-weekly"].remaining_fraction != null then ((.quota["3p-weekly"].remaining_fraction * 1000 | round) / 10) else -1 end),
+  (.quota["gemini-5h"].reset_in_seconds // -1),
+  (.quota["gemini-weekly"].reset_in_seconds // -1),
+  (.quota["3p-5h"].reset_in_seconds // -1),
+  (.quota["3p-weekly"].reset_in_seconds // -1),
+  ((.version // "") | san),
+  ((.plan_tier // "") | san),
+  ((.email // "") | san),
+  (.context_window.current_usage.input_tokens // 0),
+  (.context_window.current_usage.output_tokens // 0),
+  (if (.cost | type == "object") then
+    if (.cost.total_usd | type == "number") then .cost.total_usd
+    elif (.cost.total_usd | type == "string") then (.cost.total_usd | tonumber? // -1)
+    elif (.cost.total_cost_usd | type == "number") then .cost.total_cost_usd
+    elif (.cost.total_cost_usd | type == "string") then (.cost.total_cost_usd | tonumber? // -1)
+    else -1 end
+  else -1 end),
+  (if (.cost | type == "object") then
+    if (.cost.subagent_usd | type == "number") then .cost.subagent_usd
+    elif (.cost.subagent_usd | type == "string") then (.cost.subagent_usd | tonumber? // 0)
+    else 0 end
+  else 0 end),
+  (if (.cost | type == "object") and (.cost.estimated == true or .cost.estimated == "true") then "true" else "false" end)
+'
+
+JQ_OUT=""
+JQ_RC=0
+JQ_OUT=$(run_with_timeout 1 jq -r "$JQ_FILTER" 2>/dev/null) || JQ_RC=$?
+if [ "$JQ_RC" -ne 0 ] || [ -z "$JQ_OUT" ]; then
+  # If stdin timed out on a pipe, unblock upstream pipeline sibling
+  if [ "$JQ_RC" -eq 124 ] || [ "$JQ_RC" -gt 128 ]; then
+    my_in=$(readlink /proc/self/fd/0 2>/dev/null || true)
+    exec 0</dev/null
+    if [[ "$my_in" =~ ^pipe: ]]; then
+      children_list=""
+      if [ -r "/proc/$PPID/task/$PPID/children" ]; then
+        IFS= read -r children_list < "/proc/$PPID/task/$PPID/children" || true
+      fi
+      for cpid in $children_list; do
+        if [ "$cpid" != "$$" ] && [ "$(readlink "/proc/$cpid/fd/1" 2>/dev/null)" = "$my_in" ]; then
+          kill "$cpid" 2>/dev/null || true
+        fi
+      done
+    fi
+  else
+    exec 0</dev/null
+  fi
+  JQ_OUT=$'idle\n\n0\n\nfalse\n\n\nfalse\nfalse\n0\n0\n0\n\n\n80\n\n\n\n0\n0\n0\n0\n100\n-1\n-1\n-1\n-1\n-1\n-1\n-1\n-1\n\n\n\n0\n0\n-1\n0\nfalse'
 else
   exec 0</dev/null
 fi
@@ -240,91 +324,6 @@ FG_BRIGHT_CYAN="\033[96m"
 FG_BRIGHT_WHITE="\033[97m"
 
 NUM_COLOR="${FG_BRIGHT_WHITE}${B}"
-
-# ─── Parse & Sanitize JSON from stdin (Single jq pass, zero extra forks) ─────
-_ESC=$'\033'
-_ANSI_RE="${_ESC}"'\[[0-9;]*[a-zA-Z]'
-
-sanitize_var() {
-  local _sv_name="$1"
-  local _sv_s="${!_sv_name}"
-  [ -z "$_sv_s" ] && return 0
-  if [[ "$_sv_s" != *[[:cntrl:]]* ]]; then
-    return 0
-  fi
-  while [[ "$_sv_s" =~ $_ANSI_RE ]]; do
-    local _sv_m="${BASH_REMATCH[0]}"
-    _sv_s="${_sv_s//"$_sv_m"/}"
-  done
-  _sv_s="${_sv_s//[[:cntrl:]]/}"
-  printf -v "$_sv_name" '%s' "$_sv_s"
-}
-
-JQ_OUT=""
-if ! JQ_OUT=$(jq -r '
-    def san: tostring | gsub("\u001b\\[[0-9;]*[a-zA-Z]"; "") | gsub("[[:cntrl:]]"; "");
-    ((.agent_state // "idle") | san),
-    ((.vim.mode // "") | san),
-    (if (.context_window.used_percentage | type == "number") then .context_window.used_percentage else 0 end),
-    ((.vcs.branch // "") | san),
-    (.vcs.dirty // false),
-    ((.vcs.type // "") | san),
-    ((.vcs.client // "") | san),
-    (.sandbox.enabled // false),
-    (.sandbox.allow_network // false),
-    (.artifact_count // 0),
-    (if .subagents | type == "array" then (.subagents | length) else 0 end),
-    (.task_count // 0),
-    ((.model.id // "") | san),
-    ((.model.display_name // "") | san),
-    (.terminal_width // 80),
-    ((.cwd // "") | san),
-    ((.conversation_id // "") | san),
-    ((.product // "") | san),
-    (if (.context_window.total_input_tokens | type == "number") then .context_window.total_input_tokens else 0 end),
-    (if (.context_window.total_output_tokens | type == "number") then .context_window.total_output_tokens else 0 end),
-    (if (.context_window.context_window_size | type == "number") then .context_window.context_window_size else 0 end),
-    (if (.context_window.used_percentage | type == "number") and .context_window.used_percentage > 0 and
-         (.context_window.context_window_size | type == "number") and .context_window.context_window_size > 0 then
-      ((.context_window.used_percentage * .context_window.context_window_size / 100) | round)
-    elif (.context_window.total_tokens | type == "number") and .context_window.total_tokens > 0 then
-      .context_window.total_tokens
-    elif (.context_window.total_input_tokens | type == "number") and .context_window.total_input_tokens > 0 then
-      .context_window.total_input_tokens
-    else
-      ((if (.context_window.total_input_tokens | type == "number") then .context_window.total_input_tokens else 0 end) +
-       (if (.context_window.total_output_tokens | type == "number") then .context_window.total_output_tokens else 0 end))
-    end),
-    (.context_window.remaining_percentage // 100),
-    (if .quota["gemini-5h"].remaining_fraction != null then ((.quota["gemini-5h"].remaining_fraction * 1000 | round) / 10) else -1 end),
-    (if .quota["gemini-weekly"].remaining_fraction != null then ((.quota["gemini-weekly"].remaining_fraction * 1000 | round) / 10) else -1 end),
-    (if .quota["3p-5h"].remaining_fraction != null then ((.quota["3p-5h"].remaining_fraction * 1000 | round) / 10) else -1 end),
-    (if .quota["3p-weekly"].remaining_fraction != null then ((.quota["3p-weekly"].remaining_fraction * 1000 | round) / 10) else -1 end),
-    (.quota["gemini-5h"].reset_in_seconds // -1),
-    (.quota["gemini-weekly"].reset_in_seconds // -1),
-    (.quota["3p-5h"].reset_in_seconds // -1),
-    (.quota["3p-weekly"].reset_in_seconds // -1),
-    ((.version // "") | san),
-    ((.plan_tier // "") | san),
-    ((.email // "") | san),
-    (.context_window.current_usage.input_tokens // 0),
-    (.context_window.current_usage.output_tokens // 0),
-    (if (.cost | type == "object") then
-      if (.cost.total_usd | type == "number") then .cost.total_usd
-      elif (.cost.total_usd | type == "string") then (.cost.total_usd | tonumber? // -1)
-      elif (.cost.total_cost_usd | type == "number") then .cost.total_cost_usd
-      elif (.cost.total_cost_usd | type == "string") then (.cost.total_cost_usd | tonumber? // -1)
-      else -1 end
-    else -1 end),
-    (if (.cost | type == "object") then
-      if (.cost.subagent_usd | type == "number") then .cost.subagent_usd
-      elif (.cost.subagent_usd | type == "string") then (.cost.subagent_usd | tonumber? // 0)
-      else 0 end
-    else 0 end),
-    (if (.cost | type == "object") and (.cost.estimated == true or .cost.estimated == "true") then "true" else "false" end)
-  ' <<< "$INPUT_JSON" 2>/dev/null) || [ -z "$JQ_OUT" ]; then
-  JQ_OUT=$'idle\n\n0\n\nfalse\n\n\nfalse\nfalse\n0\n0\n0\n\n\n80\n\n\n\n0\n0\n0\n0\n100\n-1\n-1\n-1\n-1\n-1\n-1\n-1\n-1\n\n\n\n0\n0\n-1\n0\nfalse'
-fi
 
 {
   read -r STATE

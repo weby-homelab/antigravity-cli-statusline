@@ -581,6 +581,40 @@ assert_contains "$san_plain" "/tmp/safe-dir" "Embedded newline in model name doe
 assert_contains "$san_plain" "v1.2.3" "Embedded newline in model name does not shift version field"
 assert_contains "$san_plain" "cost ~\$1.23" "Embedded newline in model name does not shift cost field"
 
+# Test 12: Large JSON Payload Performance (guards against O(N^2) bash scans on stdin)
+echo "--- Testing Large JSON Payload Performance ---"
+if command -v python3 >/dev/null 2>&1; then
+  large_payload_file="$(mktemp)"
+  python3 -c '
+import json, sys
+payload = {
+    "agent_state": "working",
+    "terminal_width": 160,
+    "vcs": {"branch": "main", "dirty": True},
+    "model": {"id": "gemini-2.0-flash", "display_name": "Gemini 2.0 Flash"},
+    "subagents": [{"id": f"sub-{i}", "name": f"worker {i}", "prompt": "x " * 200} for i in range(600)],
+}
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(payload, f)
+' "$large_payload_file"
+  lp_start_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
+  lp_out=$(STATUSLINE_POWER_SUPPLY_DIR="$MOCK_PSY/s1" bash "$STATUSLINE" --classic < "$large_payload_file" 2>&1)
+  lp_res=$?
+  lp_end_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
+  lp_ms=$(((lp_end_ns - lp_start_ns) / 1000000))
+  rm -f "$large_payload_file"
+  lp_plain=$(echo "$lp_out" | strip_ansi)
+  assert_exit_code "$lp_res" 0 "Large ~270KB JSON payload renders cleanly"
+  assert_contains "$lp_plain" "subagents 600" "Large JSON payload preserves subagent count (600)"
+  if [ "$lp_ms" -lt 2000 ]; then
+    echo "  [PASS] Large ~270KB JSON payload completed quickly (${lp_ms}ms < 2000ms)"
+    PASSED=$((PASSED + 1))
+  else
+    echo "  [FAIL] Large ~270KB JSON payload took too long (${lp_ms}ms >= 2000ms)"
+    FAILED=$((FAILED + 1))
+  fi
+fi
+
 rm -rf "$MOCK_PSY"
 rm -rf "$TEST_CACHE_DIR"
 rm -rf "$TEST_WORKDIR"
