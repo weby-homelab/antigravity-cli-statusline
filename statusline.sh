@@ -185,21 +185,33 @@ run_with_timeout() {
   return $target_res
 }
 
-my_in=$(readlink /proc/self/fd/0 2>/dev/null || true)
-# Allow the CLI process and its JSON producer time to get scheduled without
-# letting a stalled stdin keep the statusline alive indefinitely.
-INPUT_JSON=$(run_with_timeout 1 cat 2>/dev/null || true)
-exec 0</dev/null
-if [ -z "$INPUT_JSON" ]; then
+# Pure-bash stdin read with a 1s deadline on Bash 4+ avoids spawning
+# readlink+timeout+cat on every refresh while still bounding stalled pipes/FIFOs.
+# Fall back to run_with_timeout on Bash 3.2 (macOS) where read -t on pipes has quirks.
+INPUT_JSON=""
+if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
+  IFS= read -r -d '' -t 1 INPUT_JSON || true
+else
+  INPUT_JSON=$(run_with_timeout 1 cat 2>/dev/null || true)
+fi
+if [ -z "${INPUT_JSON//[[:space:]]/}" ]; then
+  my_in=$(readlink /proc/self/fd/0 2>/dev/null || true)
+  exec 0</dev/null
   # If stdin timed out on a pipe, unblock upstream pipeline sibling
   if [[ "$my_in" =~ ^pipe: ]]; then
-    for cpid in $(cat "/proc/$PPID/task/$PPID/children" 2>/dev/null); do
+    children_list=""
+    if [ -r "/proc/$PPID/task/$PPID/children" ]; then
+      IFS= read -r children_list < "/proc/$PPID/task/$PPID/children" || true
+    fi
+    for cpid in $children_list; do
       if [ "$cpid" != "$$" ] && [ "$(readlink "/proc/$cpid/fd/1" 2>/dev/null)" = "$my_in" ]; then
         kill "$cpid" 2>/dev/null || true
       fi
     done
   fi
   INPUT_JSON="{}"
+else
+  exec 0</dev/null
 fi
 
 # ─── ANSI Helpers (Standard colors) ───────────────────────────────────────────
@@ -229,7 +241,91 @@ FG_BRIGHT_WHITE="\033[97m"
 
 NUM_COLOR="${FG_BRIGHT_WHITE}${B}"
 
-# ─── Parse JSON from stdin (Single jq pass for performance) ──────────────────
+# ─── Parse & Sanitize JSON from stdin (Single jq pass, zero extra forks) ─────
+_ESC=$'\033'
+_ANSI_RE="${_ESC}"'\[[0-9;]*[a-zA-Z]'
+
+sanitize_var() {
+  local _sv_name="$1"
+  local _sv_s="${!_sv_name}"
+  [ -z "$_sv_s" ] && return 0
+  if [[ "$_sv_s" != *[[:cntrl:]]* ]]; then
+    return 0
+  fi
+  while [[ "$_sv_s" =~ $_ANSI_RE ]]; do
+    local _sv_m="${BASH_REMATCH[0]}"
+    _sv_s="${_sv_s//"$_sv_m"/}"
+  done
+  _sv_s="${_sv_s//[[:cntrl:]]/}"
+  printf -v "$_sv_name" '%s' "$_sv_s"
+}
+
+JQ_OUT=""
+if ! JQ_OUT=$(jq -r '
+    def san: tostring | gsub("\u001b\\[[0-9;]*[a-zA-Z]"; "") | gsub("[[:cntrl:]]"; "");
+    ((.agent_state // "idle") | san),
+    ((.vim.mode // "") | san),
+    (if (.context_window.used_percentage | type == "number") then .context_window.used_percentage else 0 end),
+    ((.vcs.branch // "") | san),
+    (.vcs.dirty // false),
+    ((.vcs.type // "") | san),
+    ((.vcs.client // "") | san),
+    (.sandbox.enabled // false),
+    (.sandbox.allow_network // false),
+    (.artifact_count // 0),
+    (if .subagents | type == "array" then (.subagents | length) else 0 end),
+    (.task_count // 0),
+    ((.model.id // "") | san),
+    ((.model.display_name // "") | san),
+    (.terminal_width // 80),
+    ((.cwd // "") | san),
+    ((.conversation_id // "") | san),
+    ((.product // "") | san),
+    (if (.context_window.total_input_tokens | type == "number") then .context_window.total_input_tokens else 0 end),
+    (if (.context_window.total_output_tokens | type == "number") then .context_window.total_output_tokens else 0 end),
+    (if (.context_window.context_window_size | type == "number") then .context_window.context_window_size else 0 end),
+    (if (.context_window.used_percentage | type == "number") and .context_window.used_percentage > 0 and
+         (.context_window.context_window_size | type == "number") and .context_window.context_window_size > 0 then
+      ((.context_window.used_percentage * .context_window.context_window_size / 100) | round)
+    elif (.context_window.total_tokens | type == "number") and .context_window.total_tokens > 0 then
+      .context_window.total_tokens
+    elif (.context_window.total_input_tokens | type == "number") and .context_window.total_input_tokens > 0 then
+      .context_window.total_input_tokens
+    else
+      ((if (.context_window.total_input_tokens | type == "number") then .context_window.total_input_tokens else 0 end) +
+       (if (.context_window.total_output_tokens | type == "number") then .context_window.total_output_tokens else 0 end))
+    end),
+    (.context_window.remaining_percentage // 100),
+    (if .quota["gemini-5h"].remaining_fraction != null then ((.quota["gemini-5h"].remaining_fraction * 1000 | round) / 10) else -1 end),
+    (if .quota["gemini-weekly"].remaining_fraction != null then ((.quota["gemini-weekly"].remaining_fraction * 1000 | round) / 10) else -1 end),
+    (if .quota["3p-5h"].remaining_fraction != null then ((.quota["3p-5h"].remaining_fraction * 1000 | round) / 10) else -1 end),
+    (if .quota["3p-weekly"].remaining_fraction != null then ((.quota["3p-weekly"].remaining_fraction * 1000 | round) / 10) else -1 end),
+    (.quota["gemini-5h"].reset_in_seconds // -1),
+    (.quota["gemini-weekly"].reset_in_seconds // -1),
+    (.quota["3p-5h"].reset_in_seconds // -1),
+    (.quota["3p-weekly"].reset_in_seconds // -1),
+    ((.version // "") | san),
+    ((.plan_tier // "") | san),
+    ((.email // "") | san),
+    (.context_window.current_usage.input_tokens // 0),
+    (.context_window.current_usage.output_tokens // 0),
+    (if (.cost | type == "object") then
+      if (.cost.total_usd | type == "number") then .cost.total_usd
+      elif (.cost.total_usd | type == "string") then (.cost.total_usd | tonumber? // -1)
+      elif (.cost.total_cost_usd | type == "number") then .cost.total_cost_usd
+      elif (.cost.total_cost_usd | type == "string") then (.cost.total_cost_usd | tonumber? // -1)
+      else -1 end
+    else -1 end),
+    (if (.cost | type == "object") then
+      if (.cost.subagent_usd | type == "number") then .cost.subagent_usd
+      elif (.cost.subagent_usd | type == "string") then (.cost.subagent_usd | tonumber? // 0)
+      else 0 end
+    else 0 end),
+    (if (.cost | type == "object") and (.cost.estimated == true or .cost.estimated == "true") then "true" else "false" end)
+  ' <<< "$INPUT_JSON" 2>/dev/null) || [ -z "$JQ_OUT" ]; then
+  JQ_OUT=$'idle\n\n0\n\nfalse\n\n\nfalse\nfalse\n0\n0\n0\n\n\n80\n\n\n\n0\n0\n0\n0\n100\n-1\n-1\n-1\n-1\n-1\n-1\n-1\n-1\n\n\n\n0\n0\n-1\n0\nfalse'
+fi
+
 {
   read -r STATE
   read -r VIM_MODE
@@ -270,90 +366,7 @@ NUM_COLOR="${FG_BRIGHT_WHITE}${B}"
   read -r COST_TOTAL
   read -r COST_SUBAGENT
   read -r COST_ESTIMATED
-} <<< "$(
-  printf '%s' "$INPUT_JSON" | jq -r '
-    (.agent_state // "idle"),
-    (.vim.mode // ""),
-    (if (.context_window.used_percentage | type == "number") then .context_window.used_percentage else 0 end),
-    (.vcs.branch // ""),
-    (.vcs.dirty // false),
-    (.vcs.type // ""),
-    (.vcs.client // ""),
-    (.sandbox.enabled // false),
-    (.sandbox.allow_network // false),
-    (.artifact_count // 0),
-    (if .subagents | type == "array" then (.subagents | length) else 0 end),
-    (.task_count // 0),
-    (.model.id // ""),
-    (.model.display_name // ""),
-    (.terminal_width // 80),
-    (.cwd // ""),
-    (.conversation_id // ""),
-    (.product // ""),
-    (if (.context_window.total_input_tokens | type == "number") then .context_window.total_input_tokens else 0 end),
-    (if (.context_window.total_output_tokens | type == "number") then .context_window.total_output_tokens else 0 end),
-    (if (.context_window.context_window_size | type == "number") then .context_window.context_window_size else 0 end),
-    (if (.context_window.used_percentage | type == "number") and .context_window.used_percentage > 0 and
-         (.context_window.context_window_size | type == "number") and .context_window.context_window_size > 0 then
-      ((.context_window.used_percentage * .context_window.context_window_size / 100) | round)
-    elif (.context_window.total_tokens | type == "number") and .context_window.total_tokens > 0 then
-      .context_window.total_tokens
-    elif (.context_window.total_input_tokens | type == "number") and .context_window.total_input_tokens > 0 then
-      .context_window.total_input_tokens
-    else
-      ((if (.context_window.total_input_tokens | type == "number") then .context_window.total_input_tokens else 0 end) +
-       (if (.context_window.total_output_tokens | type == "number") then .context_window.total_output_tokens else 0 end))
-    end),
-    (.context_window.remaining_percentage // 100),
-    (if .quota["gemini-5h"].remaining_fraction != null then ((.quota["gemini-5h"].remaining_fraction * 1000 | round) / 10) else -1 end),
-    (if .quota["gemini-weekly"].remaining_fraction != null then ((.quota["gemini-weekly"].remaining_fraction * 1000 | round) / 10) else -1 end),
-    (if .quota["3p-5h"].remaining_fraction != null then ((.quota["3p-5h"].remaining_fraction * 1000 | round) / 10) else -1 end),
-    (if .quota["3p-weekly"].remaining_fraction != null then ((.quota["3p-weekly"].remaining_fraction * 1000 | round) / 10) else -1 end),
-    (.quota["gemini-5h"].reset_in_seconds // -1),
-    (.quota["gemini-weekly"].reset_in_seconds // -1),
-    (.quota["3p-5h"].reset_in_seconds // -1),
-    (.quota["3p-weekly"].reset_in_seconds // -1),
-    (.version // ""),
-    (.plan_tier // ""),
-    (.email // ""),
-    (.context_window.current_usage.input_tokens // 0),
-    (.context_window.current_usage.output_tokens // 0),
-    (if (.cost | type == "object") then
-      if (.cost.total_usd | type == "number") then .cost.total_usd
-      elif (.cost.total_usd | type == "string") then (.cost.total_usd | tonumber? // -1)
-      elif (.cost.total_cost_usd | type == "number") then .cost.total_cost_usd
-      elif (.cost.total_cost_usd | type == "string") then (.cost.total_cost_usd | tonumber? // -1)
-      else -1 end
-    else -1 end),
-    (if (.cost | type == "object") then
-      if (.cost.subagent_usd | type == "number") then .cost.subagent_usd
-      elif (.cost.subagent_usd | type == "string") then (.cost.subagent_usd | tonumber? // 0)
-      else 0 end
-    else 0 end),
-    (if (.cost | type == "object") and (.cost.estimated == true or .cost.estimated == "true") then "true" else "false" end)
-  ' 2>/dev/null || printf "idle\n\n0\n\nfalse\n\n\nfalse\nfalse\n0\n0\n0\n\n\n80\n\n\n\n0\n0\n0\n0\n100\n-1\n-1\n-1\n-1\n-1\n-1\n-1\n-1\n\n\n\n0\n0\n-1\n0\nfalse\n"
-)"
-
-# ─── Dynamic String Sanitization (Defensive against ANSI, newlines, control chars)
-sanitize_str() {
-  local s="$1"
-  [ -z "$s" ] && return 0
-  s=$(printf '%s' "$s" | sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g')
-  printf '%s' "$s" | tr -d '[:cntrl:]'
-}
-
-STATE=$(sanitize_str "$STATE")
-VIM_MODE=$(sanitize_str "$VIM_MODE")
-VCS_BRANCH=$(sanitize_str "$VCS_BRANCH")
-VCS_TYPE=$(sanitize_str "$VCS_TYPE")
-MODEL_ID=$(sanitize_str "$MODEL_ID")
-MODEL_NAME=$(sanitize_str "$MODEL_NAME")
-CWD=$(sanitize_str "$CWD")
-CONV_ID=$(sanitize_str "$CONV_ID")
-PRODUCT=$(sanitize_str "$PRODUCT")
-CLI_VERSION=$(sanitize_str "$CLI_VERSION")
-PLAN_TIER=$(sanitize_str "$PLAN_TIER")
-USER_EMAIL=$(sanitize_str "$USER_EMAIL")
+} <<< "$JQ_OUT"
 
 # ─── Numeric Payload Sanitization (Defensive against invalid/string JSON values) ──
 if ! [[ "$USED_PCT" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then USED_PCT=0; fi
@@ -400,61 +413,74 @@ CACHE_DIR="${CACHE_DIR%/}"
 CACHE_DIR="${CACHE_DIR:-/}"
 CACHE_UID="${UID:-$(id -u 2>/dev/null || echo 0)}"
 
+# Capture current epoch once without forking `date` on Bash 4.2+
+NOW_EPOCH="${EPOCHSECONDS:-}"
+if [ -z "$NOW_EPOCH" ]; then
+  if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 2 ]; }; then
+    printf -v NOW_EPOCH '%(%s)T' -1 2>/dev/null || true
+  fi
+  if [ -z "$NOW_EPOCH" ]; then
+    NOW_EPOCH=$(date +%s 2>/dev/null || echo "")
+  fi
+fi
+
 _write_cache_atomic() {
-  local cache_file="$1"
-  local content="$2"
-  local tmp_file
-  tmp_file=$(mktemp "${cache_file}.tmp.XXXXXX" 2>/dev/null) || return 0
-  if printf '%s' "$content" > "$tmp_file" 2>/dev/null; then
-    mv -f "$tmp_file" "$cache_file" 2>/dev/null || rm -f "$tmp_file" 2>/dev/null || true
+  local _wc_file="$1"
+  local _wc_content="$2"
+  local _wc_tmp
+  _wc_tmp=$(mktemp "${_wc_file}.tmp.XXXXXX" 2>/dev/null) || return 0
+  if printf '%s' "$_wc_content" > "$_wc_tmp" 2>/dev/null; then
+    mv -f "$_wc_tmp" "$_wc_file" 2>/dev/null || rm -f "$_wc_tmp" 2>/dev/null || true
   else
-    rm -f "$tmp_file" 2>/dev/null || true
+    rm -f "$_wc_tmp" 2>/dev/null || true
   fi
 }
 
-_tick_countdown() {
-  local val="$1"
-  local cache_file="$2"
-  local now; now=$(date +%s 2>/dev/null || echo "")
-  local int_re='^[0-9]{1,18}$'
+_tick_countdown_to() {
+  local _tc_out="$1"
+  local _tc_val="$2"
+  local _tc_file="$3"
+  local _tc_now="$NOW_EPOCH"
+  local _tc_int_re='^[0-9]{1,18}$'
 
-  if ! [[ "$val" =~ $int_re ]] || [ "$(( 10#$val ))" -le 0 ]; then
-    rm -f "$cache_file" 2>/dev/null || true
-    echo "-1"
+  if ! [[ "$_tc_val" =~ $_tc_int_re ]] || [ "$(( 10#$_tc_val ))" -le 0 ]; then
+    [ -e "$_tc_file" ] && rm -f "$_tc_file" 2>/dev/null || true
+    printf -v "$_tc_out" '%s' "-1"
     return
   fi
 
-  local val_num=$(( 10#$val ))
-  if ! [[ "$now" =~ $int_re ]]; then
-    echo "$val_num"
+  local _tc_val_num=$(( 10#$_tc_val ))
+  if ! [[ "$_tc_now" =~ $_tc_int_re ]]; then
+    printf -v "$_tc_out" '%s' "$_tc_val_num"
     return
   fi
-  local now_num=$(( 10#$now ))
+  local _tc_now_num=$(( 10#$_tc_now ))
 
-  if [ -f "$cache_file" ]; then
-    local cached=""
-    cached=$(< "$cache_file") 2>/dev/null || cached=""
-    local cache_re='^([0-9]{1,18}):([0-9]{1,18})$'
-    if [[ "$cached" =~ $cache_re ]]; then
-      local orig_val=$(( 10#${BASH_REMATCH[1]} ))
-      local orig_time=$(( 10#${BASH_REMATCH[2]} ))
-      local elapsed=$(( now_num - orig_time ))
-      local live=$(( orig_val - elapsed ))
-      local drift=$(( val_num - orig_val ))
-      if [ "$drift" -lt 0 ]; then drift=$(( -drift )); fi
+  if [ -r "$_tc_file" ]; then
+    local _tc_cached=""
+    IFS= read -r -d '' _tc_cached < "$_tc_file" || true
+    _tc_cached="${_tc_cached%$'\n'}"
+    local _tc_cache_re='^([0-9]{1,18}):([0-9]{1,18})$'
+    if [[ "$_tc_cached" =~ $_tc_cache_re ]]; then
+      local _tc_orig_val=$(( 10#${BASH_REMATCH[1]} ))
+      local _tc_orig_time=$(( 10#${BASH_REMATCH[2]} ))
+      local _tc_elapsed=$(( _tc_now_num - _tc_orig_time ))
+      local _tc_live=$(( _tc_orig_val - _tc_elapsed ))
+      local _tc_drift=$(( _tc_val_num - _tc_orig_val ))
+      if [ "$_tc_drift" -lt 0 ]; then _tc_drift=$(( -_tc_drift )); fi
 
-      if [ "$elapsed" -lt 0 ] || [ "$drift" -gt 120 ] || [ "$live" -le 0 ]; then
-        _write_cache_atomic "$cache_file" "${val_num}:${now_num}"$'\n'
-        echo "$val_num"
+      if [ "$_tc_elapsed" -lt 0 ] || [ "$_tc_drift" -gt 120 ] || [ "$_tc_live" -le 0 ]; then
+        _write_cache_atomic "$_tc_file" "${_tc_val_num}:${_tc_now_num}"$'\n'
+        printf -v "$_tc_out" '%s' "$_tc_val_num"
       else
-        echo "$live"
+        printf -v "$_tc_out" '%s' "$_tc_live"
       fi
       return
     fi
   fi
 
-  _write_cache_atomic "$cache_file" "${val_num}:${now_num}"$'\n'
-  echo "$val_num"
+  _write_cache_atomic "$_tc_file" "${_tc_val_num}:${_tc_now_num}"$'\n'
+  printf -v "$_tc_out" '%s' "$_tc_val_num"
 }
 
 # Set dynamic width boundaries
@@ -619,11 +645,13 @@ if [ "$SHOW_BRANCH" = "true" ]; then
   else
     GIT_DIR="${CWD:-.}"
     if [ -d "$GIT_DIR" ]; then
-      git_branch=$(run_with_timeout 1 git -C "$GIT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+      git_branch=$(run_with_timeout 1 git --no-optional-locks -C "$GIT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
       if [ -n "$git_branch" ]; then
         VCS_BRANCH="$git_branch"
+        sanitize_var VCS_BRANCH
         VCS_TYPE="git"
-        if [ -n "$(run_with_timeout 1 git -C "$GIT_DIR" status --porcelain -uno 2>/dev/null | head -n 1)" ]; then
+        git_dirty_out=$(run_with_timeout 1 git --no-optional-locks -C "$GIT_DIR" status --porcelain -uno 2>/dev/null || true)
+        if [ -n "$git_dirty_out" ]; then
           VCS_DIRTY="true"
         else
           VCS_DIRTY="false"
@@ -664,147 +692,192 @@ if [ "$SHOW_SYS" = "true" ]; then
   fi
 fi
 
-# ─── Helpers for values ──────────────────────────────────────────────────────
-PCT_FMT=$(LC_NUMERIC=C printf "%.1f" "$USED_PCT" 2>/dev/null || echo "0.0")
+# ─── Helpers for values (Pure Bash, zero subshells) ──────────────────────────
+LC_NUMERIC=C printf -v PCT_FMT "%.1f" "$USED_PCT" 2>/dev/null || PCT_FMT="0.0"
 PCT_INT=${USED_PCT%.*}; PCT_INT=${PCT_INT:-0}
 
-human_format() {
-  local num=$1
-  if [ -z "$num" ] || [ "$num" -eq 0 ] 2>/dev/null; then
-    echo "0"
+human_format_to() {
+  local _hf_out="$1"
+  local _hf_num="$2"
+  if [ -z "$_hf_num" ] || [ "$_hf_num" -eq 0 ] 2>/dev/null; then
+    printf -v "$_hf_out" '%s' "0"
     return
   fi
-  if [ "$num" -ge 999500 ] 2>/dev/null; then
-    echo "$(( (num + 50000) / 1000000 )).$((( (num + 50000) % 1000000 ) / 100000 ))M"
-  elif [ "$num" -ge 1000 ] 2>/dev/null; then
-    echo "$(( (num + 50) / 1000 )).$((( (num + 50) % 1000 ) / 100 ))K"
+  if [ "$_hf_num" -ge 999500 ] 2>/dev/null; then
+    printf -v "$_hf_out" '%s.%sM' "$(( (_hf_num + 50000) / 1000000 ))" "$(( ((_hf_num + 50000) % 1000000) / 100000 ))"
+  elif [ "$_hf_num" -ge 1000 ] 2>/dev/null; then
+    printf -v "$_hf_out" '%s.%sK' "$(( (_hf_num + 50) / 1000 ))" "$(( ((_hf_num + 50) % 1000) / 100 ))"
   else
-    echo "$num"
+    printf -v "$_hf_out" '%s' "$_hf_num"
   fi
 }
 
-INPUT_TOK_FMT=$(human_format "$INPUT_TOKENS")
-OUTPUT_TOK_FMT=$(human_format "$OUTPUT_TOKENS")
-CTX_LIMIT_FMT=$(human_format "$CTX_LIMIT")
-CTX_USED_FMT=$(human_format "$CTX_USED")
-TURN_INPUT_FMT=$(human_format "$TURN_INPUT_TOKENS")
-TURN_OUTPUT_FMT=$(human_format "$TURN_OUTPUT_TOKENS")
+human_format_to INPUT_TOK_FMT "$INPUT_TOKENS"
+human_format_to OUTPUT_TOK_FMT "$OUTPUT_TOKENS"
+human_format_to CTX_LIMIT_FMT "$CTX_LIMIT"
+human_format_to CTX_USED_FMT "$CTX_USED"
+human_format_to TURN_INPUT_FMT "$TURN_INPUT_TOKENS"
+human_format_to TURN_OUTPUT_FMT "$TURN_OUTPUT_TOKENS"
+
+format_usd_to() {
+  local _fu_out="$1"
+  local _fu_val="$2"
+  if [ -z "$_fu_val" ] || ! [[ "$_fu_val" =~ ^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]]; then
+    printf -v "$_fu_out" '%s' ""
+    return
+  fi
+  local _fu_mant="${_fu_val%%[eE]*}"
+  if ! [[ "$_fu_mant" =~ [1-9] ]]; then
+    printf -v "$_fu_out" '%s' ""
+    return
+  fi
+  local _fu_exp=0
+  if [[ "$_fu_val" == *[eE]* ]]; then
+    local _fu_exp_raw="${_fu_val#*[eE]}"
+    if [[ "$_fu_exp_raw" == -* ]]; then
+      _fu_exp=$(( -10#${_fu_exp_raw#-} ))
+    else
+      _fu_exp=$(( 10#${_fu_exp_raw#+} ))
+    fi
+  fi
+  local _fu_int_d="$_fu_mant"
+  local _fu_frac_d=""
+  if [[ "$_fu_mant" == *.* ]]; then
+    _fu_int_d="${_fu_mant%%.*}"
+    _fu_frac_d="${_fu_mant#*.}"
+  fi
+  _fu_int_d="${_fu_int_d#"${_fu_int_d%%[!0]*}"}"
+  local _fu_digits="${_fu_int_d}${_fu_frac_d}"
+  local _fu_dec_pos=$(( ${#_fu_int_d} + _fu_exp ))
+  if [ "$_fu_dec_pos" -le -4 ]; then
+    printf -v "$_fu_out" '%s' '<$0.0001'
+    return
+  fi
+  local _fu_int_str="0"
+  local _fu_frac_str=""
+  if [ "$_fu_dec_pos" -le 0 ]; then
+    local _fu_z_pad=""
+    case "$(( -_fu_dec_pos ))" in
+      1) _fu_z_pad="0" ;;
+      2) _fu_z_pad="00" ;;
+      3) _fu_z_pad="000" ;;
+    esac
+    _fu_frac_str="${_fu_z_pad}${_fu_digits}"
+  elif [ "$_fu_dec_pos" -ge "${#_fu_digits}" ]; then
+    local _fu_r_cnt=$(( _fu_dec_pos - ${#_fu_digits} ))
+    local _fu_r_pad=""
+    if [ "$_fu_r_cnt" -gt 0 ]; then
+      printf -v _fu_r_pad "%0*d" "$_fu_r_cnt" 0
+    fi
+    _fu_int_str="${_fu_digits}${_fu_r_pad}"
+    _fu_int_str="${_fu_int_str#"${_fu_int_str%%[!0]*}"}"
+    printf -v "$_fu_out" '$%s.00' "${_fu_int_str:-0}"
+    return
+  else
+    _fu_int_str="${_fu_digits:0:$_fu_dec_pos}"
+    _fu_frac_str="${_fu_digits:$_fu_dec_pos}"
+  fi
+  _fu_int_str="${_fu_int_str#"${_fu_int_str%%[!0]*}"}"
+  _fu_int_str="${_fu_int_str:-0}"
+  _fu_frac_str="${_fu_frac_str}00000"
+
+  if [ "$_fu_int_str" = "0" ] && [ "${_fu_frac_str:0:4}" = "0000" ]; then
+    printf -v "$_fu_out" '%s' '<$0.0001'
+    return
+  fi
+  if [ "$_fu_int_str" = "0" ] && [ "$(( 10#${_fu_frac_str:0:5} ))" -lt 995 ]; then
+    local _fu_u4=$(( 10#${_fu_frac_str:0:4} ))
+    if [ "${_fu_frac_str:4:1}" -ge 5 ]; then
+      _fu_u4=$(( _fu_u4 + 1 ))
+    fi
+    printf -v "$_fu_out" '$0.%04d' "$_fu_u4"
+    return
+  fi
+  local _fu_cents=$(( 10#${_fu_frac_str:0:2} ))
+  if [ "${_fu_frac_str:2:1}" -ge 5 ]; then
+    _fu_cents=$(( _fu_cents + 1 ))
+  fi
+  local _fu_dollars=$(( 10#$_fu_int_str + _fu_cents / 100 ))
+  local _fu_cents_rem=$(( _fu_cents % 100 ))
+  printf -v "$_fu_out" '$%d.%02d' "$_fu_dollars" "$_fu_cents_rem"
+}
 
 format_usd() {
-  local val="$1"
-  if [ -z "$val" ] || ! [[ "$val" =~ ^[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$ ]]; then
-    echo ""
+  local _fu_res=""
+  format_usd_to _fu_res "$1"
+  printf '%s' "$_fu_res"
+}
+
+shorten_path_to() {
+  local _sp_out="$1"
+  local _sp_path="$2"
+  if [ -z "$_sp_path" ]; then
+    printf -v "$_sp_out" '%s' ""
     return
   fi
-  local mant="${val%%[eE]*}"
-  if ! [[ "$mant" =~ [1-9] ]]; then
-    echo ""
-    return
-  fi
-  local exp=0
-  if [[ "$val" == *[eE]* ]]; then
-    local exp_raw="${val#*[eE]}"
-    if [[ "$exp_raw" == -* ]]; then
-      exp=$(( -10#${exp_raw#-} ))
-    else
-      exp=$(( 10#${exp_raw#+} ))
-    fi
-  fi
-  local int_d="$mant"
-  local frac_d=""
-  if [[ "$mant" == *.* ]]; then
-    int_d="${mant%%.*}"
-    frac_d="${mant#*.}"
-  fi
-  int_d="${int_d#"${int_d%%[!0]*}"}"
-  local digits="${int_d}${frac_d}"
-  local dec_pos=$(( ${#int_d} + exp ))
-  if [ "$dec_pos" -le -4 ]; then
-    echo "<\$0.0001"
-    return
-  fi
-  local int_str="0"
-  local frac_str=""
-  if [ "$dec_pos" -le 0 ]; then
-    local z_pad=""
-    case "$(( -dec_pos ))" in
-      1) z_pad="0" ;;
-      2) z_pad="00" ;;
-      3) z_pad="000" ;;
-    esac
-    frac_str="${z_pad}${digits}"
-  elif [ "$dec_pos" -ge "${#digits}" ]; then
-    local r_cnt=$(( dec_pos - ${#digits} ))
-    local r_pad=""
-    if [ "$r_cnt" -gt 0 ]; then
-      printf -v r_pad "%0*d" "$r_cnt" 0
-    fi
-    int_str="${digits}${r_pad}"
-    int_str="${int_str#"${int_str%%[!0]*}"}"
-    printf "\$%s.00" "${int_str:-0}"
-    return
+  _sp_path="${_sp_path/#$HOME/\~}"
+  if [ "${#_sp_path}" -gt 25 ]; then
+    local _sp_base="$_sp_path"
+    while [ "${#_sp_base}" -gt 1 ] && [[ "$_sp_base" == */ ]]; do
+      _sp_base="${_sp_base%/}"
+    done
+    [ "$_sp_base" != "/" ] && _sp_base="${_sp_base##*/}"
+    printf -v "$_sp_out" '...%s' "$_sp_base"
   else
-    int_str="${digits:0:$dec_pos}"
-    frac_str="${digits:$dec_pos}"
-  fi
-  int_str="${int_str#"${int_str%%[!0]*}"}"
-  int_str="${int_str:-0}"
-  frac_str="${frac_str}00000"
-
-  if [ "$int_str" = "0" ] && [ "${frac_str:0:4}" = "0000" ]; then
-    echo "<\$0.0001"
-    return
-  fi
-  if [ "$int_str" = "0" ] && [ "$(( 10#${frac_str:0:5} ))" -lt 995 ]; then
-    local u4=$(( 10#${frac_str:0:4} ))
-    if [ "${frac_str:4:1}" -ge 5 ]; then
-      u4=$(( u4 + 1 ))
-    fi
-    printf "\$0.%04d" "$u4"
-    return
-  fi
-  local cents=$(( 10#${frac_str:0:2} ))
-  if [ "${frac_str:2:1}" -ge 5 ]; then
-    cents=$(( cents + 1 ))
-  fi
-  local dollars=$(( 10#$int_str + cents / 100 ))
-  local cents_rem=$(( cents % 100 ))
-  printf "\$%d.%02d" "$dollars" "$cents_rem"
-}
-
-shorten_path() {
-  local path=$1
-  if [ -z "$path" ]; then
-    echo ""
-    return
-  fi
-  path="${path/#$HOME/\~}"
-  if [ "${#path}" -gt 25 ]; then
-    echo "...$(basename "$path")"
-  else
-    echo "$path"
+    printf -v "$_sp_out" '%s' "$_sp_path"
   fi
 }
-CWD_SHORT=$(shorten_path "$CWD")
+shorten_path_to CWD_SHORT "$CWD"
 
-visible_len() {
-  local str
-  printf -v str '%b' "$1"
-  local esc
-  esc=$(printf '\033')
-  local re="$esc"'\['"[0-9;]*[a-zA-Z]"
-  while [[ "$str" =~ $re ]]; do
-    local m="${BASH_REMATCH[0]}"
-    str="${str//"$m"/}"
-  done
-  echo "${#str}"
+visible_len_to() {
+  local _vl_out="$1"
+  local _vl_str
+  printf -v _vl_str '%b' "$2"
+  if [[ "$_vl_str" == *"$_ESC"* ]]; then
+    while [[ "$_vl_str" =~ $_ANSI_RE ]]; do
+      local _vl_m="${BASH_REMATCH[0]}"
+      _vl_str="${_vl_str//"$_vl_m"/}"
+    done
+  fi
+  printf -v "$_vl_out" '%s' "${#_vl_str}"
 }
 
-# Get Tailscale and Host Info
+# Get Tailscale and Host Info (only displayed at >= 110 cols; Tailscale IP cached 60s)
 HOST_INFO=""
-if [ "$SHOW_HOST" = "true" ]; then
-  HOST_NAME=$(hostname 2>/dev/null || echo "")
-  TS_IP=$(ip -4 addr show dev tailscale0 2>/dev/null | grep -o 'inet [0-9.]*' | cut -d' ' -f2 || echo "")
+if [ "$SHOW_HOST" = "true" ] && [ "$COLS" -ge 110 ]; then
+  HOST_NAME=""
+  if [ -r /proc/sys/kernel/hostname ]; then
+    IFS= read -r HOST_NAME < /proc/sys/kernel/hostname || HOST_NAME=""
+  elif [ -n "${HOSTNAME:-}" ]; then
+    HOST_NAME="$HOSTNAME"
+  else
+    HOST_NAME=$(hostname 2>/dev/null || echo "")
+  fi
+  TS_IP=""
+  if [ ! -d /sys/class/net ] || [ -d /sys/class/net/tailscale0 ]; then
+    ts_cache="${CACHE_DIR}/agy_ts_ip_${CACHE_UID}"
+    ts_hit=0
+    if [ -r "$ts_cache" ] && [[ "${NOW_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+      ts_cached=""
+      IFS= read -r ts_cached < "$ts_cache" || ts_cached=""
+      if [[ "$ts_cached" =~ ^([0-9.]*):([0-9]{1,18})$ ]]; then
+        ts_age=$(( 10#$NOW_EPOCH - 10#${BASH_REMATCH[2]} ))
+        if [ "$ts_age" -ge 0 ] && [ "$ts_age" -le 60 ]; then
+          TS_IP="${BASH_REMATCH[1]}"
+          ts_hit=1
+        fi
+      fi
+    fi
+    if [ "$ts_hit" -eq 0 ] && command -v ip >/dev/null 2>&1; then
+      ip_out=$(ip -4 -o addr show dev tailscale0 2>/dev/null || true)
+      if [[ "$ip_out" =~ inet\ ([0-9.]+) ]]; then
+        TS_IP="${BASH_REMATCH[1]}"
+      fi
+      if [[ "${NOW_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+        _write_cache_atomic "$ts_cache" "${TS_IP}:${NOW_EPOCH}"$'\n'
+      fi
+    fi
+  fi
   if [ -n "$HOST_NAME" ]; then
     if [ -n "$TS_IP" ]; then
       HOST_INFO="${HOST_NAME} (${TS_IP})"
@@ -827,29 +900,33 @@ if [ "$SHOW_POWER" = "true" ]; then
     has_ac_adapter=0
     for d in "$POWER_DIR"/*; do
       [ -d "$d" ] || continue
-      dev_name=$(basename "$d")
+      dev_name="${d##*/}"
 
       # Skip peripheral devices (mice, keyboards, controllers)
-      scope=$(cat "$d/scope" 2>/dev/null || echo "")
+      scope=""
+      [ -r "$d/scope" ] && IFS= read -r scope < "$d/scope" || true
       if [ "$scope" = "Device" ] || [[ "$dev_name" =~ ^hidpp_ ]] || [[ "$dev_name" =~ mouse ]] || [[ "$dev_name" =~ keyboard ]]; then
         continue
       fi
 
-      psy_type=$(cat "$d/type" 2>/dev/null || echo "")
+      psy_type=""
+      [ -r "$d/type" ] && IFS= read -r psy_type < "$d/type" || true
 
       # Check for AC / Mains / USB chargers
       if [ "$psy_type" = "Mains" ] || [[ "$dev_name" =~ ^(AC|ACAD|ADP|Mains) ]]; then
         has_ac_adapter=1
-        if [ -f "$d/online" ]; then
-          online_val=$(cat "$d/online" 2>/dev/null || echo "0")
+        if [ -r "$d/online" ]; then
+          online_val="0"
+          IFS= read -r online_val < "$d/online" || true
           if [ "$online_val" = "1" ]; then
             AC_CONNECTED=1
           fi
         fi
       elif [ "$psy_type" = "USB" ]; then
         if [[ ! "$dev_name" =~ ucsi-source ]]; then
-          if [ -f "$d/online" ]; then
-            online_val=$(cat "$d/online" 2>/dev/null || echo "0")
+          if [ -r "$d/online" ]; then
+            online_val="0"
+            IFS= read -r online_val < "$d/online" || true
             if [ "$online_val" = "1" ]; then
               AC_CONNECTED=1
               has_ac_adapter=1
@@ -858,8 +935,10 @@ if [ "$SHOW_POWER" = "true" ]; then
         fi
       elif [ "$psy_type" = "Battery" ] || [ "$psy_type" = "UPS" ] || [[ "$dev_name" =~ ^BAT ]]; then
         HAS_SYS_BATTERY=1
-        b_status=$(cat "$d/status" 2>/dev/null || echo "")
-        b_cap=$(cat "$d/capacity" 2>/dev/null || echo "")
+        b_status=""
+        b_cap=""
+        [ -r "$d/status" ] && IFS= read -r b_status < "$d/status" || true
+        [ -r "$d/capacity" ] && IFS= read -r b_cap < "$d/capacity" || true
         if [ -n "$b_cap" ] && [ -z "$SYS_BAT_CAP" ]; then
           SYS_BAT_CAP="$b_cap"
         fi
@@ -876,11 +955,11 @@ if [ "$SHOW_POWER" = "true" ]; then
   elif command -v pmset &>/dev/null; then
     cache_file="${CACHE_DIR}/agy_pmset_cache_${CACHE_UID}"
     pmset_out=""
-    now=$(date +%s 2>/dev/null || echo 0)
+    now="${NOW_EPOCH:-0}"
     if [ -f "$cache_file" ]; then
       cache_mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file" 2>/dev/null || echo 0)
       if [[ "$now" =~ ^[0-9]+$ ]] && [[ "$cache_mtime" =~ ^[0-9]+$ ]] && [ $(( 10#$now - 10#$cache_mtime )) -le 15 ]; then
-        pmset_out=$(cat "$cache_file" 2>/dev/null || echo "")
+        IFS= read -r -d '' pmset_out < "$cache_file" || true
       fi
     fi
     if [ -z "$pmset_out" ]; then
@@ -907,188 +986,195 @@ if [ "$SHOW_POWER" = "true" ]; then
 fi
 
 # ─── Segment powerline formatter ──────────────────────────────────────────────
-make_segment() {
-  local bg_color="$1"
-  local fg_text="$2"
-  local text="$3"
-  local next_bg="$4"
-  
+make_segment_to() {
+  local _ms_out="$1"
+  local _ms_bg="$2"
+  local _ms_fg="$3"
+  local _ms_text="$4"
+  local _ms_next_bg="$5"
+
   if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-    echo -n "${bg_color}${text}${R} "
+    printf -v "$_ms_out" '%s' "${_ms_bg}${_ms_text}${R} "
     return
   fi
 
-  local current_bg_code="${bg_color}"
-  local next_bg_code="${next_bg}"
-  local fg_sep_code=$(echo -n "$current_bg_code" | sed 's/48;/38;/')
-  
-  if [ -n "$next_bg_code" ]; then
-    echo -n "${current_bg_code}${fg_text} ${text} ${next_bg_code}${fg_sep_code}${R}"
+  local _ms_fg_sep="${_ms_bg/48;/38;}"
+
+  if [ -n "$_ms_next_bg" ]; then
+    printf -v "$_ms_out" '%s' "${_ms_bg}${_ms_fg} ${_ms_text} ${_ms_next_bg}${_ms_fg_sep}${R}"
   else
-    echo -n "${current_bg_code}${fg_text} ${text} \033[0m${fg_sep_code}${R}"
+    printf -v "$_ms_out" '%s' "${_ms_bg}${_ms_fg} ${_ms_text} \033[0m${_ms_fg_sep}${R}"
   fi
 }
 
-to_ansi_color() {
-  local code="$1"
-  case "$code" in
-    75)  echo -n "${FG_BRIGHT_BLUE}" ;;
-    37)  echo -n "${FG_BRIGHT_CYAN}" ;;
-    135) echo -n "${FG_BRIGHT_MAGENTA}" ;;
-    76)  echo -n "${FG_BRIGHT_GREEN}" ;;
-    197) echo -n "${FG_BRIGHT_RED}" ;;
-    214) echo -n "${FG_BRIGHT_YELLOW}" ;;
-    244) echo -n "${FG_GRAY}" ;;
-    *)   echo -n "" ;;
+to_ansi_color_to() {
+  local _ac_out="$1"
+  case "$2" in
+    75)  printf -v "$_ac_out" '%s' "${FG_BRIGHT_BLUE}" ;;
+    37)  printf -v "$_ac_out" '%s' "${FG_BRIGHT_CYAN}" ;;
+    135) printf -v "$_ac_out" '%s' "${FG_BRIGHT_MAGENTA}" ;;
+    76)  printf -v "$_ac_out" '%s' "${FG_BRIGHT_GREEN}" ;;
+    197) printf -v "$_ac_out" '%s' "${FG_BRIGHT_RED}" ;;
+    214) printf -v "$_ac_out" '%s' "${FG_BRIGHT_YELLOW}" ;;
+    244) printf -v "$_ac_out" '%s' "${FG_GRAY}" ;;
+    *)   printf -v "$_ac_out" '%s' "" ;;
   esac
 }
 
 # ─── Rounded Pill badge formatter ─────────────────────────────────────────────
-make_badge() {
-  local icon="$1"
-  local val="$2"
-  local icon_color="$3"
-  local bg_color="236"
-  
+make_badge_to() {
+  local _mb_out="$1"
+  local _mb_icon="$2"
+  local _mb_val="$3"
+  local _mb_icon_color="$4"
+  local _mb_bg_color="236"
+
   if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-    local ansi_c=$(to_ansi_color "$icon_color")
-    if [ "$icon" = "$val" ]; then
-      echo -n "${ansi_c}${val}${R}"
+    local _mb_ansi_c=""
+    to_ansi_color_to _mb_ansi_c "$_mb_icon_color"
+    if [ "$_mb_icon" = "$_mb_val" ]; then
+      printf -v "$_mb_out" '%s' "${_mb_ansi_c}${_mb_val}${R}"
     else
-      echo -n "${ansi_c}${icon} ${NUM_COLOR}${val}${R}"
+      printf -v "$_mb_out" '%s' "${_mb_ansi_c}${_mb_icon} ${NUM_COLOR}${_mb_val}${R}"
     fi
     return
   fi
 
-  echo -n "\033[38;5;${bg_color}m\033[48;5;${bg_color}m\033[38;5;${icon_color}m${icon} \033[38;5;255m\033[1m${val}\033[0m\033[38;5;${bg_color}m\033[0m"
+  printf -v "$_mb_out" '%s' "\033[38;5;${_mb_bg_color}m\033[48;5;${_mb_bg_color}m\033[38;5;${_mb_icon_color}m${_mb_icon} \033[38;5;255m\033[1m${_mb_val}\033[0m\033[38;5;${_mb_bg_color}m\033[0m"
 }
 
 # ─── Quota formatting ────────────────────────────────────────────────────────
-format_reset_time() {
-  local sec=$1
-  if [ -z "$sec" ] || [ "$sec" -le 0 ]; then
-    echo -n ""
+format_reset_time_to() {
+  local _fr_out="$1"
+  local _fr_sec="$2"
+  if [ -z "$_fr_sec" ] || [ "$_fr_sec" -le 0 ]; then
+    printf -v "$_fr_out" '%s' ""
     return
   fi
 
-  local days=$((sec / 86400))
-  local rem=$((sec % 86400))
-  local hours=$((rem / 3600))
-  rem=$((rem % 3600))
-  local mins=$((rem / 60))
+  local _fr_days=$((_fr_sec / 86400))
+  local _fr_rem=$((_fr_sec % 86400))
+  local _fr_hours=$((_fr_rem / 3600))
+  _fr_rem=$((_fr_rem % 3600))
+  local _fr_mins=$((_fr_rem / 60))
 
-  if [ "$days" -gt 0 ]; then
-    if [ "$hours" -gt 0 ]; then
-      echo -n "${days}d ${hours}h"
+  if [ "$_fr_days" -gt 0 ]; then
+    if [ "$_fr_hours" -gt 0 ]; then
+      printf -v "$_fr_out" '%sd %sh' "$_fr_days" "$_fr_hours"
     else
-      echo -n "${days}d"
+      printf -v "$_fr_out" '%sd' "$_fr_days"
     fi
-  elif [ "$hours" -gt 0 ]; then
-    if [ "$mins" -gt 0 ]; then
-      echo -n "${hours}h ${mins}m"
+  elif [ "$_fr_hours" -gt 0 ]; then
+    if [ "$_fr_mins" -gt 0 ]; then
+      printf -v "$_fr_out" '%sh %sm' "$_fr_hours" "$_fr_mins"
     else
-      echo -n "${hours}h"
+      printf -v "$_fr_out" '%sh' "$_fr_hours"
     fi
-  elif [ "$mins" -gt 0 ]; then
-    echo -n "${mins}m"
+  elif [ "$_fr_mins" -gt 0 ]; then
+    printf -v "$_fr_out" '%sm' "$_fr_mins"
   else
-    echo -n "<1m"
+    printf -v "$_fr_out" '%s' "<1m"
   fi
 }
 
-make_quota_bar() {
-  local val=$1
-  local label=$2
-  local bar_color_num=$3
-  local reset_sec=$4
-  
-  local reset_label=" ${ICON_RESET} "
-  local separator=""
+make_quota_bar_to() {
+  local _qb_out="$1"
+  local _qb_val="$2"
+  local _qb_label="$3"
+  local _qb_bar_color="$4"
+  local _qb_reset_sec="$5"
+
+  local _qb_reset_label=" ${ICON_RESET} "
+  local _qb_sep=""
   if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-    separator="${FG_GRAY} · ${R}"
+    _qb_sep="${FG_GRAY} · ${R}"
   else
-    separator=" "
+    _qb_sep=" "
   fi
-  
-  if [ -z "$val" ] || [[ "$val" == -* ]]; then
-    local bar=""
-    for ((i = 0; i < QUOTA_BAR_LEN; i++)); do
+
+  local _qb_i
+  if [ -z "$_qb_val" ] || [[ "$_qb_val" == -* ]]; then
+    local _qb_bar=""
+    for ((_qb_i = 0; _qb_i < QUOTA_BAR_LEN; _qb_i++)); do
       if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-        bar="${bar}·"
+        _qb_bar="${_qb_bar}·"
       else
-        bar="${bar}░"
+        _qb_bar="${_qb_bar}░"
       fi
     done
-    echo -n "${separator}${FG_BRIGHT_WHITE}${B}${label}${R} ${FG_GRAY}${bar} N/A${R}"
+    printf -v "$_qb_out" '%s' "${_qb_sep}${FG_BRIGHT_WHITE}${B}${_qb_label}${R} ${FG_GRAY}${_qb_bar} N/A${R}"
     return
   fi
 
-  local val_int=${val%.*}
-  val_int=${val_int:-0}
-  
-  local text_color="76"
-  if [ "$val_int" -lt 20 ]; then
-    text_color="197"
-  elif [ "$val_int" -lt 50 ]; then
-    text_color="214"
+  local _qb_val_int=${_qb_val%.*}
+  _qb_val_int=${_qb_val_int:-0}
+
+  local _qb_text_color="76"
+  if [ "$_qb_val_int" -lt 20 ]; then
+    _qb_text_color="197"
+  elif [ "$_qb_val_int" -lt 50 ]; then
+    _qb_text_color="214"
   fi
 
-  local filled=$((val_int * QUOTA_BAR_LEN / 100))
-  local remainder=$(( (val_int * QUOTA_BAR_LEN) % 100 ))
-  
-  local bar=""
-  for ((i = 0; i < QUOTA_BAR_LEN; i++)); do
-    if [ "$i" -lt "$filled" ]; then
+  local _qb_filled=$((_qb_val_int * QUOTA_BAR_LEN / 100))
+  local _qb_remainder=$(( (_qb_val_int * QUOTA_BAR_LEN) % 100 ))
+
+  local _qb_bar=""
+  for ((_qb_i = 0; _qb_i < QUOTA_BAR_LEN; _qb_i++)); do
+    if [ "$_qb_i" -lt "$_qb_filled" ]; then
       if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-        bar="${bar}█"
+        _qb_bar="${_qb_bar}█"
       else
-        bar="${bar}\033[38;5;${bar_color_num}m█${R}"
+        _qb_bar="${_qb_bar}\033[38;5;${_qb_bar_color}m█${R}"
       fi
-    elif [ "$i" -eq "$filled" ]; then
+    elif [ "$_qb_i" -eq "$_qb_filled" ]; then
       if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-        if [ "$remainder" -ge 75 ]; then bar="${bar}▓"
-        elif [ "$remainder" -ge 50 ]; then bar="${bar}▒"
-        elif [ "$remainder" -ge 25 ]; then bar="${bar}░"
-        else                               bar="${bar}·"
+        if [ "$_qb_remainder" -ge 75 ]; then _qb_bar="${_qb_bar}▓"
+        elif [ "$_qb_remainder" -ge 50 ]; then _qb_bar="${_qb_bar}▒"
+        elif [ "$_qb_remainder" -ge 25 ]; then _qb_bar="${_qb_bar}░"
+        else                                  _qb_bar="${_qb_bar}·"
         fi
       else
-        if [ "$remainder" -ge 75 ]; then
-          bar="${bar}\033[38;5;${bar_color_num}m▓${R}${FG_GRAY}"
-        elif [ "$remainder" -ge 50 ]; then
-          bar="${bar}\033[38;5;${bar_color_num}m▒${R}${FG_GRAY}"
-        elif [ "$remainder" -ge 25 ]; then
-          bar="${bar}\033[38;5;${bar_color_num}m░${R}${FG_GRAY}"
+        if [ "$_qb_remainder" -ge 75 ]; then
+          _qb_bar="${_qb_bar}\033[38;5;${_qb_bar_color}m▓${R}${FG_GRAY}"
+        elif [ "$_qb_remainder" -ge 50 ]; then
+          _qb_bar="${_qb_bar}\033[38;5;${_qb_bar_color}m▒${R}${FG_GRAY}"
+        elif [ "$_qb_remainder" -ge 25 ]; then
+          _qb_bar="${_qb_bar}\033[38;5;${_qb_bar_color}m░${R}${FG_GRAY}"
         else
-          bar="${bar}${FG_GRAY}░${R}"
+          _qb_bar="${_qb_bar}${FG_GRAY}░${R}"
         fi
       fi
     else
       if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-        bar="${bar}·"
+        _qb_bar="${_qb_bar}·"
       else
-        bar="${bar}${FG_GRAY}░${R}"
+        _qb_bar="${_qb_bar}${FG_GRAY}░${R}"
       fi
     fi
   done
 
-  local reset_str=""
-  if [ -n "$reset_sec" ] && [ "$reset_sec" -gt 0 ]; then
-    reset_str="${reset_label}$(format_reset_time "$reset_sec")"
+  local _qb_reset_str=""
+  if [ -n "$_qb_reset_sec" ] && [ "$_qb_reset_sec" -gt 0 ]; then
+    local _qb_rt=""
+    format_reset_time_to _qb_rt "$_qb_reset_sec"
+    _qb_reset_str="${_qb_reset_label}${_qb_rt}"
   fi
 
   if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-    local text_ansi=$(to_ansi_color "$text_color")
-    local bar_ansi=$(to_ansi_color "$bar_color_num")
-    echo -n "${separator}${FG_BRIGHT_WHITE}${B}${label}${R} ${bar_ansi}${bar}${R} ${text_ansi}${val}%${R}${reset_str}"
+    local _qb_text_ansi=""
+    local _qb_bar_ansi=""
+    to_ansi_color_to _qb_text_ansi "$_qb_text_color"
+    to_ansi_color_to _qb_bar_ansi "$_qb_bar_color"
+    printf -v "$_qb_out" '%s' "${_qb_sep}${FG_BRIGHT_WHITE}${B}${_qb_label}${R} ${_qb_bar_ansi}${_qb_bar}${R} ${_qb_text_ansi}${_qb_val}%${R}${_qb_reset_str}"
   else
-    local label_bg="236"
-    local bar_bg="235"
-    echo -n "${separator}\033[38;5;${label_bg}m\033[48;5;${label_bg}m\033[38;5;${text_color}m${label}\033[48;5;${bar_bg}m \033[0m${bar}\033[48;5;${label_bg}m \033[38;5;${text_color}m\033[1m${val}%\033[0m\033[38;5;${label_bg}m\033[0m${reset_str}"
+    local _qb_label_bg="236"
+    local _qb_bar_bg="235"
+    printf -v "$_qb_out" '%s' "${_qb_sep}\033[38;5;${_qb_label_bg}m\033[48;5;${_qb_label_bg}m\033[38;5;${_qb_text_color}m${_qb_label}\033[48;5;${_qb_bar_bg}m \033[0m${_qb_bar}\033[48;5;${_qb_label_bg}m \033[38;5;${_qb_text_color}m\033[1m${_qb_val}%\033[0m\033[38;5;${_qb_label_bg}m\033[0m${_qb_reset_str}"
   fi
 }
 
 # Determine active quota based on actual availability
-QUOTA_FMT=""
 if [ "$SHOW_QUOTA" = "true" ]; then
   IS_3P=false
   case "$MODEL_ID" in
@@ -1138,34 +1224,13 @@ if [ "$SHOW_QUOTA" = "true" ]; then
     fi
   fi
 
-
   if [ "${Q_5H_R:- -1}" -gt 0 ] 2>/dev/null; then
-    Q_5H_R=$(_tick_countdown "$Q_5H_R" "${CACHE_DIR}/agy_quota_${Q_POOL:-default}_5h_reset_${CACHE_UID}")
+    _tick_countdown_to Q_5H_R "$Q_5H_R" "${CACHE_DIR}/agy_quota_${Q_POOL:-default}_5h_reset_${CACHE_UID}"
   fi
   if [ "${Q_WK_R:- -1}" -gt 0 ] 2>/dev/null; then
-    Q_WK_R=$(_tick_countdown "$Q_WK_R" "${CACHE_DIR}/agy_quota_${Q_POOL:-default}_wk_reset_${CACHE_UID}")
-  fi
-
-  if { [ -n "$Q_5H" ] && [ "$Q_5H" != "-1" ]; } || { [ -n "$Q_WK" ] && [ "$Q_WK" != "-1" ]; }; then
-    QUOTA_FMT="$(make_quota_bar "$Q_5H" "5H" "37" "$Q_5H_R") $(make_quota_bar "$Q_WK" "7D" "135" "$Q_WK_R")"
+    _tick_countdown_to Q_WK_R "$Q_WK_R" "${CACHE_DIR}/agy_quota_${Q_POOL:-default}_wk_reset_${CACHE_UID}"
   fi
 fi
-
-# Right-align printing helper
-print_right_aligned() {
-  local left="$1"
-  local right="$2"
-  local total_cols="$3"
-
-  local left_vis right_vis pad
-  left_vis=$(visible_len "$left")
-  right_vis=$(visible_len "$right")
-
-  pad=$(( total_cols - left_vis - right_vis ))
-  [ "$pad" -lt 1 ] && pad=1
-
-  printf "%b%*s%b\n" "$left" "$pad" "" "$right"
-}
 
 # ─── Context Bar Formatting ──────────────────────────────────────────────────
 FILLED=$((PCT_INT * BAR_LEN / 100))
@@ -1216,7 +1281,7 @@ else
       BAR="${BAR}\033[38;5;236m░\033[0m"
     fi
   done
-  
+
   # Pill badge for Context Bar
   label_bg="236"
   bar_bg="235"
@@ -1230,25 +1295,29 @@ else
 fi
 
 # ─── Statistics & Telemetry Badges ──────────────────────────────────────────
-ART_FMT=$(make_badge "${ICON_ARTIFACTS}" "${ARTIFACTS}" "75")
-if [ "${SUBAGENTS:-0}" -gt 0 ] 2>/dev/null; then
-  SUB_FMT=$(make_badge "${ICON_SUBAGENTS}" "${SUBAGENTS}" "37")
+ART_FMT=""
+[ "$SHOW_ARTIFACTS" = "true" ] && make_badge_to ART_FMT "${ICON_ARTIFACTS}" "${ARTIFACTS}" "75"
+if [ "$SHOW_SUBAGENTS" = "true" ] && [ "${SUBAGENTS:-0}" -gt 0 ] 2>/dev/null; then
+  make_badge_to SUB_FMT "${ICON_SUBAGENTS}" "${SUBAGENTS}" "37"
 else
   SUB_FMT=""
 fi
-BG_FMT=$(make_badge "${ICON_TASKS}" "${BG_TASKS}" "135")
+BG_FMT=""
+[ "$SHOW_TASKS" = "true" ] && make_badge_to BG_FMT "${ICON_TASKS}" "${BG_TASKS}" "135"
 
 # Session Cost Badge
 COST_FMT=""
 if [ "$SHOW_COST" = "true" ] && [ "$COST_TOTAL" != "-1" ]; then
-  cost_total_str=$(format_usd "$COST_TOTAL")
+  cost_total_str=""
+  format_usd_to cost_total_str "$COST_TOTAL"
   if [ -n "$cost_total_str" ]; then
     if [ "$COST_ESTIMATED" = "true" ]; then
       cost_label="~${cost_total_str}"
     else
       cost_label="${cost_total_str}"
     fi
-    cost_sub_str=$(format_usd "$COST_SUBAGENT")
+    cost_sub_str=""
+    format_usd_to cost_sub_str "$COST_SUBAGENT"
     if [ -n "$cost_sub_str" ]; then
       cost_label="${cost_label} | sub: ${cost_sub_str}"
     fi
@@ -1263,7 +1332,7 @@ if [ "$SHOW_COST" = "true" ] && [ "$COST_TOTAL" != "-1" ]; then
     elif [ "${cost_dollars:-0}" -ge 1 ] 2>/dev/null; then
       cost_color="214"
     fi
-    COST_FMT=$(make_badge "${ICON_COST}" "${cost_label}" "$cost_color")
+    make_badge_to COST_FMT "${ICON_COST}" "${cost_label}" "$cost_color"
   fi
 fi
 
@@ -1278,84 +1347,74 @@ if [ -n "$MEM_PCT" ] && [ -n "$LOAD_1M" ]; then
   elif [ "$MEM_PCT" -ge 65 ] 2>/dev/null; then
     sys_color="214"
   fi
-  SYS_FMT=$(make_badge "${ICON_SYS}" "RAM:${MEM_PCT}% | ld:${LOAD_1M}" "$sys_color")
+  make_badge_to SYS_FMT "${ICON_SYS}" "RAM:${MEM_PCT}% | ld:${LOAD_1M}" "$sys_color"
 fi
 
 # Sandbox Badge
 SB_FMT=""
-if [ "$SANDBOX" = "true" ]; then
-  if [ "$SANDBOX_NET" = "true" ]; then
-    SB_FMT=$(make_badge "${ICON_SANDBOX_NET}" "net-on" "76")
+if [ "$SHOW_SANDBOX" = "true" ]; then
+  if [ "$SANDBOX" = "true" ]; then
+    if [ "$SANDBOX_NET" = "true" ]; then
+      make_badge_to SB_FMT "${ICON_SANDBOX_NET}" "net-on" "76"
+    else
+      make_badge_to SB_FMT "${ICON_SANDBOX_NONET}" "net-off" "214"
+    fi
   else
-    SB_FMT=$(make_badge "${ICON_SANDBOX_NONET}" "net-off" "214")
+    make_badge_to SB_FMT "${ICON_SANDBOX_OFF}" "host" "244"
   fi
-else
-  SB_FMT=$(make_badge "${ICON_SANDBOX_OFF}" "host" "244")
 fi
 
 # Power Badge
 POWER_FMT=""
-if [ "$AC_CONNECTED" = "1" ]; then
-  POWER_FMT=$(make_badge "${ICON_AC}" "AC" "76")
-elif [ "$HAS_SYS_BATTERY" = "1" ]; then
-  label="BAT"
-  if [ -n "$SYS_BAT_CAP" ]; then
-    label="${SYS_BAT_CAP}%"
-  fi
-  POWER_FMT=$(make_badge "${ICON_BAT}" "$label" "214")
-fi
-
-# Token counters
-TOK_DETAILS_WIDE=""
-TOK_DETAILS_MED=""
-if [ "$CTX_USED" -gt 0 ] 2>/dev/null; then
-  turn_str=""
-  if [ "$TURN_INPUT_TOKENS" -gt 0 ] || [ "$TURN_OUTPUT_TOKENS" -gt 0 ]; then
-    turn_str=" | turn: +${TURN_INPUT_FMT}/${TURN_OUTPUT_FMT}"
-  fi
-  if [ "$USE_CLASSIC_ICONS" = "true" ]; then
-    TOK_DETAILS_WIDE=" (${CTX_USED_FMT}/${CTX_LIMIT_FMT})${DOT_L2}(total: ${INPUT_TOK_FMT}/${OUTPUT_TOK_FMT}${turn_str})"
-    TOK_DETAILS_MED=" (${CTX_USED_FMT}/${CTX_LIMIT_FMT})"
-  else
-    TOK_DETAILS_WIDE=" (${CTX_USED_FMT}/${CTX_LIMIT_FMT})${DOT_L2}${FG_YELLOW}${ICON_TOK_SUM} ${R} (total: ${INPUT_TOK_FMT}/${OUTPUT_TOK_FMT}${turn_str})"
-    TOK_DETAILS_MED=" (${CTX_USED_FMT}/${CTX_LIMIT_FMT})"
+if [ "$SHOW_POWER" = "true" ]; then
+  if [ "$AC_CONNECTED" = "1" ]; then
+    make_badge_to POWER_FMT "${ICON_AC}" "AC" "76"
+  elif [ "$HAS_SYS_BATTERY" = "1" ]; then
+    label="BAT"
+    if [ -n "$SYS_BAT_CAP" ]; then
+      label="${SYS_BAT_CAP}%"
+    fi
+    make_badge_to POWER_FMT "${ICON_BAT}" "$label" "214"
   fi
 fi
 
 MODEL_DISP="${MODEL_NAME:-$MODEL_ID}"
 
 # ─── Dynamic LINE1 Assembly (Powerline segments) ────────────────────────────
-truncate_str() {
-  local str="$1"
-  local max_l="$2"
-  if [ "${#str}" -gt "$max_l" ] && [ "$max_l" -gt 3 ]; then
-    echo "${str:0:$((max_l - 3))}..."
+truncate_str_to() {
+  local _ts_out="$1"
+  local _ts_str="$2"
+  local _ts_max="$3"
+  if [ "${#_ts_str}" -gt "$_ts_max" ] && [ "$_ts_max" -gt 3 ]; then
+    printf -v "$_ts_out" '%s...' "${_ts_str:0:$((_ts_max - 3))}"
   else
-    echo "$str"
+    printf -v "$_ts_out" '%s' "$_ts_str"
   fi
 }
 
-calc_line1_len() {
-  local is_classic="$1"
-  shift
+calc_line1_len_to() {
+  local _cl_out="$1"
+  local _cl_classic="$2"
+  shift 2
   if [ "$#" -eq 0 ]; then
-    echo "0"
+    printf -v "$_cl_out" '%s' "0"
     return
   fi
-  local total=0
-  if [ "$is_classic" = "true" ]; then
-    for s in "$@"; do
-      local l; l=$(visible_len "$s")
-      total=$(( total + l + 1 ))
+  local _cl_total=0
+  local _cl_s _cl_l
+  if [ "$_cl_classic" = "true" ]; then
+    for _cl_s in "$@"; do
+      visible_len_to _cl_l "$_cl_s"
+      _cl_total=$(( _cl_total + _cl_l + 1 ))
     done
   else
-    total=2
-    for s in "$@"; do
-      local l; l=$(visible_len "$s")
-      total=$(( total + l + 3 ))
+    _cl_total=2
+    for _cl_s in "$@"; do
+      visible_len_to _cl_l "$_cl_s"
+      _cl_total=$(( _cl_total + _cl_l + 3 ))
     done
   fi
-  echo "$total"
+  printf -v "$_cl_out" '%s' "$_cl_total"
 }
 
 ACTIVE_SEGS=()
@@ -1365,28 +1424,33 @@ ACTIVE_FGS=()
 # 1. State
 if [ "$SHOW_STATE" = "true" ]; then
   case "$STATE" in
-    idle)     
+    idle)
       STATE_SEG="${ICON_READY} READY"
       STATE_BG="$BG_READY"
       STATE_FG="$FG_READY_TEXT"
       ;;
-    thinking) 
+    thinking)
       STATE_SEG="${ICON_THINKING} THINKING"
       STATE_BG="$BG_THINKING"
       STATE_FG="$FG_THINKING_TEXT"
       ;;
-    working)  
+    working)
       STATE_SEG="${ICON_WORKING} WORKING"
       STATE_BG="$BG_WORKING"
       STATE_FG="$FG_WORKING_TEXT"
       ;;
-    tool_use) 
+    tool_use)
       STATE_SEG="${ICON_TOOL} TOOL"
       STATE_BG="$BG_TOOL"
       STATE_FG="$FG_TOOL_TEXT"
       ;;
-    *)        
-      STATE_SEG="${ICON_STATE_UNKNOWN} $(echo "$STATE" | tr '[:lower:]' '[:upper:]')"
+    *)
+      if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then
+        state_upper="${STATE^^}"
+      else
+        state_upper=$(printf '%s' "$STATE" | tr '[:lower:]' '[:upper:]')
+      fi
+      STATE_SEG="${ICON_STATE_UNKNOWN} ${state_upper}"
       STATE_BG="$BG_UNKNOWN"
       STATE_FG="$FG_UNKNOWN_TEXT"
       ;;
@@ -1431,7 +1495,7 @@ fi
 
 # 3. VCS Branch
 if [ "$SHOW_BRANCH" = "true" ] && [ -n "$VCS_BRANCH" ]; then
-  b_disp=$(truncate_str "$VCS_BRANCH" "$max_b")
+  truncate_str_to b_disp "$VCS_BRANCH" "$max_b"
   [ "$VCS_DIRTY" = "true" ] && b_disp="${b_disp}*"
   ACTIVE_SEGS+=("${ICON_VCS} ${b_disp}")
   if [ "$VCS_DIRTY" = "true" ]; then
@@ -1445,7 +1509,7 @@ fi
 
 # 4. Model
 if [ "$SHOW_MODEL" = "true" ] && [ -n "$MODEL_DISP" ]; then
-  m_disp=$(truncate_str "$MODEL_DISP" "$max_m")
+  truncate_str_to m_disp "$MODEL_DISP" "$max_m"
   if [ "$USE_CLASSIC_ICONS" = "true" ]; then
     ACTIVE_SEGS+=("${m_disp}")
   else
@@ -1456,10 +1520,13 @@ if [ "$SHOW_MODEL" = "true" ] && [ -n "$MODEL_DISP" ]; then
 fi
 
 # Clamp essential segments if they exceed COLS
-while [ "${#ACTIVE_SEGS[@]}" -gt 0 ] && [ "$(calc_line1_len "$USE_CLASSIC_ICONS" "${ACTIVE_SEGS[@]}")" -gt "$COLS" ]; do
+l1_len=0
+while [ "${#ACTIVE_SEGS[@]}" -gt 0 ]; do
+  calc_line1_len_to l1_len "$USE_CLASSIC_ICONS" "${ACTIVE_SEGS[@]}"
+  [ "$l1_len" -le "$COLS" ] && break
   if [ "$max_m" -gt 8 ] && [ -n "$MODEL_DISP" ] && [ "$SHOW_MODEL" = "true" ]; then
     max_m=$(( max_m - 3 ))
-    m_disp=$(truncate_str "$MODEL_DISP" "$max_m")
+    truncate_str_to m_disp "$MODEL_DISP" "$max_m"
     if [ "$USE_CLASSIC_ICONS" = "true" ]; then m_seg="${m_disp}"; else m_seg="${ICON_MODEL} ${m_disp}"; fi
     for ((idx=0; idx<${#ACTIVE_SEGS[@]}; idx++)); do
       if [[ "${ACTIVE_SEGS[idx]}" =~ ${m_disp:0:4} ]]; then
@@ -1469,7 +1536,7 @@ while [ "${#ACTIVE_SEGS[@]}" -gt 0 ] && [ "$(calc_line1_len "$USE_CLASSIC_ICONS"
     done
   elif [ "$max_b" -gt 8 ] && [ -n "$VCS_BRANCH" ] && [ "$SHOW_BRANCH" = "true" ]; then
     max_b=$(( max_b - 3 ))
-    b_disp=$(truncate_str "$VCS_BRANCH" "$max_b")
+    truncate_str_to b_disp "$VCS_BRANCH" "$max_b"
     [ "$VCS_DIRTY" = "true" ] && b_disp="${b_disp}*"
     vcs_seg="${ICON_VCS} ${b_disp}"
     for ((idx=0; idx<${#ACTIVE_SEGS[@]}; idx++)); do
@@ -1485,9 +1552,10 @@ done
 
 # 5. Directory
 if [ "$SHOW_DIR" = "true" ] && [ -n "$CWD_SHORT" ]; then
-  d_disp=$(truncate_str "$CWD_SHORT" "$max_d")
+  truncate_str_to d_disp "$CWD_SHORT" "$max_d"
   d_seg="${ICON_DIR} ${d_disp}"
-  if [ "$(calc_line1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$d_seg")" -le "$COLS" ]; then
+  calc_line1_len_to l1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$d_seg"
+  if [ "$l1_len" -le "$COLS" ]; then
     ACTIVE_SEGS+=("$d_seg")
     ACTIVE_BGS+=("$BG_DIR")
     ACTIVE_FGS+=("$FG_DIR_TEXT")
@@ -1497,7 +1565,8 @@ fi
 # 6. Conversation
 if [ "$SHOW_CONV" = "true" ] && [ -n "$CONV_ID" ] && [ "$COLS" -ge 80 ]; then
   conv_seg="${ICON_CONV} ${CONV_ID:0:8}"
-  if [ "$(calc_line1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$conv_seg")" -le "$COLS" ]; then
+  calc_line1_len_to l1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$conv_seg"
+  if [ "$l1_len" -le "$COLS" ]; then
     ACTIVE_SEGS+=("$conv_seg")
     ACTIVE_BGS+=("$BG_META")
     ACTIVE_FGS+=("$FG_META_TEXT")
@@ -1514,13 +1583,14 @@ if [ "$SHOW_ACCOUNT" = "true" ] && { [ -n "$PLAN_TIER" ] || [ -n "$USER_EMAIL" ]
       u_label="${USER_EMAIL}"
     fi
   fi
-  u_label=$(truncate_str "$u_label" 25)
+  truncate_str_to u_label "$u_label" 25
   if [ "$USE_CLASSIC_ICONS" = "true" ]; then
     u_seg="${u_label}"
   else
     u_seg="👤 ${u_label}"
   fi
-  if [ "$(calc_line1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$u_seg")" -le "$COLS" ]; then
+  calc_line1_len_to l1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$u_seg"
+  if [ "$l1_len" -le "$COLS" ]; then
     ACTIVE_SEGS+=("$u_seg")
     ACTIVE_BGS+=("$BG_META")
     ACTIVE_FGS+=("$FG_META_TEXT")
@@ -1529,13 +1599,14 @@ fi
 
 # 8. Host IP
 if [ "$SHOW_HOST" = "true" ] && [ -n "$HOST_INFO" ] && [ "$COLS" -ge 110 ]; then
-  host_label=$(truncate_str "$HOST_INFO" 20)
+  truncate_str_to host_label "$HOST_INFO" 20
   if [ "$USE_CLASSIC_ICONS" = "true" ]; then
     host_seg="${host_label}"
   else
     host_seg="󰒋 ${host_label}"
   fi
-  if [ "$(calc_line1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$host_seg")" -le "$COLS" ]; then
+  calc_line1_len_to l1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$host_seg"
+  if [ "$l1_len" -le "$COLS" ]; then
     ACTIVE_SEGS+=("$host_seg")
     ACTIVE_BGS+=("$BG_META")
     ACTIVE_FGS+=("$FG_META_TEXT")
@@ -1544,8 +1615,9 @@ fi
 
 # 9. Version
 if [ "$SHOW_VERSION" = "true" ] && [ -n "$CLI_VERSION" ] && [ "$COLS" -ge 120 ]; then
-  ver_label=$(truncate_str "v${CLI_VERSION}" 10)
-  if [ "$(calc_line1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$ver_label")" -le "$COLS" ]; then
+  truncate_str_to ver_label "v${CLI_VERSION}" 10
+  calc_line1_len_to l1_len "$USE_CLASSIC_ICONS" ${ACTIVE_SEGS[@]+"${ACTIVE_SEGS[@]}"} "$ver_label"
+  if [ "$l1_len" -le "$COLS" ]; then
     ACTIVE_SEGS+=("$ver_label")
     ACTIVE_BGS+=("$BG_META")
     ACTIVE_FGS+=("$FG_META_TEXT")
@@ -1553,7 +1625,9 @@ if [ "$SHOW_VERSION" = "true" ] && [ -n "$CLI_VERSION" ] && [ "$COLS" -ge 120 ];
 fi
 
 # Safeguard: pop from end if still exceeds
-while [ "${#ACTIVE_SEGS[@]}" -gt 1 ] && [ "$(calc_line1_len "$USE_CLASSIC_ICONS" "${ACTIVE_SEGS[@]}")" -gt "$COLS" ]; do
+while [ "${#ACTIVE_SEGS[@]}" -gt 1 ]; do
+  calc_line1_len_to l1_len "$USE_CLASSIC_ICONS" "${ACTIVE_SEGS[@]}"
+  [ "$l1_len" -le "$COLS" ] && break
   last_idx=$(( ${#ACTIVE_SEGS[@]} - 1 ))
   unset "ACTIVE_SEGS[last_idx]"
   unset "ACTIVE_BGS[last_idx]"
@@ -1571,7 +1645,8 @@ for ((i = 0; i < num_segs; i++)); do
   if [ "$((i + 1))" -lt "$num_segs" ]; then
     next_bg="${ACTIVE_BGS[i+1]}"
   fi
-  LINE1="${LINE1}$(make_segment "${ACTIVE_BGS[i]}" "${ACTIVE_FGS[i]}" "${ACTIVE_SEGS[i]}" "$next_bg")"
+  make_segment_to seg_str "${ACTIVE_BGS[i]}" "${ACTIVE_FGS[i]}" "${ACTIVE_SEGS[i]}" "$next_bg"
+  LINE1="${LINE1}${seg_str}"
 done
 
 # ─── Smart Dynamic Line-Packing Engine ───────────────────────────────────────
@@ -1592,7 +1667,8 @@ if [ "$SHOW_TOKENS_USAGE" = "true" ] && [ "$CTX_USED" -gt 0 ] 2>/dev/null; then
   if [ "$USE_CLASSIC_ICONS" = "true" ]; then
     BADGE_LIST+=("(total: ${INPUT_TOK_FMT}/${OUTPUT_TOK_FMT}${turn_str})")
   else
-    BADGE_LIST+=("$(make_badge "${ICON_TOK_SUM}" "total: ${INPUT_TOK_FMT}/${OUTPUT_TOK_FMT}${turn_str}" "220")")
+    make_badge_to tok_badge "${ICON_TOK_SUM}" "total: ${INPUT_TOK_FMT}/${OUTPUT_TOK_FMT}${turn_str}" "220"
+    BADGE_LIST+=("$tok_badge")
   fi
 fi
 
@@ -1629,10 +1705,12 @@ fi
 # 9. Quotas
 if [ "$SHOW_QUOTA" = "true" ]; then
   if { [ -n "$Q_5H" ] && [ "$Q_5H" != "-1" ]; }; then
-    BADGE_LIST+=("$(make_quota_bar "$Q_5H" "5H" "37" "$Q_5H_R")")
+    make_quota_bar_to qb_5h "$Q_5H" "5H" "37" "$Q_5H_R"
+    BADGE_LIST+=("$qb_5h")
   fi
   if { [ -n "$Q_WK" ] && [ "$Q_WK" != "-1" ]; }; then
-    BADGE_LIST+=("$(make_quota_bar "$Q_WK" "7D" "135" "$Q_WK_R")")
+    make_quota_bar_to qb_wk "$Q_WK" "7D" "135" "$Q_WK_R"
+    BADGE_LIST+=("$qb_wk")
   fi
 fi
 
@@ -1655,8 +1733,8 @@ if [ "$max_vis" -lt 40 ]; then max_vis=40; fi
 if [ "${#BADGE_LIST[@]}" -gt 0 ]; then
   for badge in "${BADGE_LIST[@]}"; do
     [ -z "$badge" ] && continue
-    b_vis=$(visible_len "$badge")
-    
+    visible_len_to b_vis "$badge"
+
     if [ -z "$curr_line" ]; then
       curr_line="$badge"
       curr_vis=$b_vis

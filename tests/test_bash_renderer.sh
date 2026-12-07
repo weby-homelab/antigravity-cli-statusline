@@ -568,6 +568,19 @@ fi
 rm -rf "$CONC_CACHE_DIR"
 rm -rf "$QUOTA_CACHE_TEST_DIR"
 
+# Test 11: ANSI Escape & Embedded Newline Sanitization Without Field Shifting
+echo "--- Testing ANSI & Control-Character Sanitization ---"
+san_payload='{"agent_state":"working","terminal_width":160,"model":{"display_name":"\u001b[31mEvil\u001b[0m\tModel\r\n"},"vcs":{"branch":"\u001b[1;32mfeat/clean\u001b[0m","dirty":true},"cwd":"/tmp/\u001b[33msafe-dir\u001b[0m","version":"1.2.3","cost":{"total_usd":1.23,"estimated":true}}'
+san_out=$(printf '%s' "$san_payload" | STATUSLINE_POWER_SUPPLY_DIR="$MOCK_PSY/s1" bash "$STATUSLINE" --classic 2>&1)
+san_res=$?
+san_plain=$(echo "$san_out" | strip_ansi)
+assert_exit_code "$san_res" 0 "ANSI and embedded newline payload renders without error"
+assert_contains "$san_plain" "EvilModel" "ANSI escapes and control chars are stripped from model name"
+assert_contains "$san_plain" "feat/clean*" "ANSI escapes are stripped from branch name"
+assert_contains "$san_plain" "/tmp/safe-dir" "Embedded newline in model name does not shift cwd field"
+assert_contains "$san_plain" "v1.2.3" "Embedded newline in model name does not shift version field"
+assert_contains "$san_plain" "cost ~\$1.23" "Embedded newline in model name does not shift cost field"
+
 rm -rf "$MOCK_PSY"
 rm -rf "$TEST_CACHE_DIR"
 rm -rf "$TEST_WORKDIR"
