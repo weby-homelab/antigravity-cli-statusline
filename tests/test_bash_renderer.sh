@@ -20,7 +20,7 @@ assert_contains() {
   local output="$1"
   local expected="$2"
   local desc="$3"
-  if echo "$output" | grep -qF -- "$expected"; then
+  if grep -qF -- "$expected" <<< "$output"; then
     echo "  [PASS] ${desc}"
     PASSED=$((PASSED + 1))
   else
@@ -35,7 +35,7 @@ assert_not_contains() {
   local output="$1"
   local unexpected="$2"
   local desc="$3"
-  if ! echo "$output" | grep -qF -- "$unexpected"; then
+  if ! grep -qF -- "$unexpected" <<< "$output"; then
     echo "  [PASS] ${desc}"
     PASSED=$((PASSED + 1))
   else

@@ -967,14 +967,14 @@ if [ "$SHOW_POWER" = "true" ]; then
         _write_cache_atomic "$cache_file" "$pmset_out"
       fi
     fi
-    if [ -z "$pmset_out" ] || echo "$pmset_out" | grep -q -i "No battery"; then
+    if [ -z "$pmset_out" ] || grep -q -i "No battery" <<< "$pmset_out"; then
       AC_CONNECTED=1
       HAS_SYS_BATTERY=0
-    elif echo "$pmset_out" | grep -q "AC Power"; then
+    elif grep -q "AC Power" <<< "$pmset_out"; then
       AC_CONNECTED=1
       HAS_SYS_BATTERY=1
       SYS_BAT_CAP=$(echo "$pmset_out" | grep -o "[0-9]\{1,3\}%" | tr -d "%" | head -n 1 || echo "")
-    elif echo "$pmset_out" | grep -q "Battery Power"; then
+    elif grep -q "Battery Power" <<< "$pmset_out"; then
       AC_CONNECTED=0
       HAS_SYS_BATTERY=1
       SYS_BAT_CAP=$(echo "$pmset_out" | grep -o "[0-9]\{1,3\}%" | tr -d "%" | head -n 1 || echo "")

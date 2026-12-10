@@ -27,7 +27,7 @@ echo "--- Test 1: 0 Subagents ---"
 payload_0='{"agent_state":"idle","terminal_width":120,"subagents":[]}'
 out_0=$(echo "$payload_0" | bash "$STATUSLINE" --classic 2>&1)
 plain_0=$(echo "$out_0" | strip_ansi)
-if ! echo "$plain_0" | grep -qiE "subagent"; then
+if ! grep -qiE "subagent" <<< "$plain_0"; then
   echo "  [PASS] 0 subagents displays cleanly without subagents badge"
   PASSED=$((PASSED + 1))
 else
@@ -40,7 +40,7 @@ echo "--- Test 2: Transition 0 -> 1 Subagent ---"
 payload_1='{"agent_state":"idle","terminal_width":120,"subagents":[{"id":"sub-1","name":"worker","status":"running"}]}'
 out_1=$(echo "$payload_1" | bash "$STATUSLINE" --classic 2>&1)
 plain_1=$(echo "$out_1" | strip_ansi)
-if echo "$plain_1" | grep -qF "1" && echo "$plain_1" | grep -qiE "subagent"; then
+if grep -qF "1" <<< "$plain_1" && grep -qiE "subagent" <<< "$plain_1"; then
   echo "  [PASS] 0 -> 1 shows 1 subagent immediately"
   PASSED=$((PASSED + 1))
 else
@@ -52,7 +52,7 @@ fi
 echo "--- Test 3: Transition 1 -> 0 Subagents ---"
 out_1_to_0=$(echo "$payload_0" | bash "$STATUSLINE" --classic 2>&1)
 plain_1_to_0=$(echo "$out_1_to_0" | strip_ansi)
-if ! echo "$plain_1_to_0" | grep -qiE "subagent"; then
+if ! grep -qiE "subagent" <<< "$plain_1_to_0"; then
   echo "  [PASS] 1 -> 0 shows 0 immediately"
   PASSED=$((PASSED + 1))
 else
@@ -65,7 +65,7 @@ echo "--- Test 4: Transition 0 -> 3 Subagents ---"
 payload_3='{"agent_state":"idle","terminal_width":120,"subagents":[{"id":"1"},{"id":"2"},{"id":"3"}]}'
 out_3=$(echo "$payload_3" | bash "$STATUSLINE" --classic 2>&1)
 plain_3=$(echo "$out_3" | strip_ansi)
-if echo "$plain_3" | grep -qF "3" && echo "$plain_3" | grep -qiE "subagent"; then
+if grep -qF "3" <<< "$plain_3" && grep -qiE "subagent" <<< "$plain_3"; then
   echo "  [PASS] 0 -> 3 shows 3 subagents immediately"
   PASSED=$((PASSED + 1))
 else
