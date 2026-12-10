@@ -9,6 +9,8 @@ STATUSLINE="${REPO_ROOT}/statusline.sh"
 FIXTURES="${SCRIPT_DIR}/fixtures"
 # Keep live Git branch data out of fixtures so it cannot change layout assertions.
 TEST_WORKDIR="$(mktemp -d)"
+TEST_CACHE_DIR="$(mktemp -d)"
+export STATUSLINE_CACHE_DIR="$TEST_CACHE_DIR"
 cd "$TEST_WORKDIR" || exit 1
 
 PASSED=0
@@ -478,7 +480,143 @@ else
   FAILED=$((FAILED + 1))
 fi
 
+# Test 10: Quota Countdown Cache Resilience, Atomicity & Pool Isolation
+echo "--- Testing Quota Countdown Cache Resilience & Pool Isolation ---"
+QUOTA_CACHE_TEST_DIR="$(mktemp -d)"
+TEST_UID="${UID:-$(id -u)}"
+GEMINI_WK_CACHE="${QUOTA_CACHE_TEST_DIR}/agy_quota_gemini_wk_reset_${TEST_UID}"
+GEMINI_5H_CACHE="${QUOTA_CACHE_TEST_DIR}/agy_quota_gemini_5h_reset_${TEST_UID}"
+TP_WK_CACHE="${QUOTA_CACHE_TEST_DIR}/agy_quota_3p_wk_reset_${TEST_UID}"
+TP_5H_CACHE="${QUOTA_CACHE_TEST_DIR}/agy_quota_3p_5h_reset_${TEST_UID}"
+
+# 10a: Multi-line corrupted cache file (overlapping non-atomic write artifact) self-heals without crashing
+printf '5913:1796302618\n8\n' > "$GEMINI_WK_CACHE"
+printf 'not-a-number\n' > "$GEMINI_5H_CACHE"
+corrupt_out=$(cat "${FIXTURES}/quota_both_gemini_model.json" | STATUSLINE_CACHE_DIR="$QUOTA_CACHE_TEST_DIR" bash "$STATUSLINE" --classic 2>&1)
+corrupt_res=$?
+assert_exit_code "$corrupt_res" 0 "Corrupted multi-line quota cache does not crash statusline"
+corrupt_plain=$(echo "$corrupt_out" | strip_ansi)
+assert_not_contains "$corrupt_plain" "syntax error" "Corrupted quota cache emits no bash arithmetic syntax error"
+assert_contains "$corrupt_plain" "85%" "Corrupted quota cache still renders Gemini quota"
+healed_wk=$(< "$GEMINI_WK_CACHE")
+if [[ "$healed_wk" =~ ^86400:[0-9]+$ ]]; then
+  echo "  [PASS] Corrupted weekly cache self-healed to valid format ($healed_wk)"
+  PASSED=$((PASSED + 1))
+else
+  echo "  [FAIL] Corrupted weekly cache did not self-heal (got: '$healed_wk')"
+  FAILED=$((FAILED + 1))
+fi
+
+# 10b: Leading-zero and future-timestamp cache values do not fail arithmetic or inflate countdown
+printf '0009:0008\n' > "$GEMINI_5H_CACHE"
+printf '5913:9999999999\n' > "$GEMINI_WK_CACHE"
+edge_out=$(cat "${FIXTURES}/quota_both_gemini_model.json" | STATUSLINE_CACHE_DIR="$QUOTA_CACHE_TEST_DIR" bash "$STATUSLINE" --classic 2>&1)
+edge_res=$?
+assert_exit_code "$edge_res" 0 "Leading-zero and future-timestamp cache values handled safely"
+assert_not_contains "$(echo "$edge_out" | strip_ansi)" "value too great for base" "Leading-zero cache values avoid octal arithmetic errors"
+
+# 10c: Gemini and 3P quota pools use separate cache files and do not overwrite each other
+rm -f "${QUOTA_CACHE_TEST_DIR}"/agy_quota_*
+cat "${FIXTURES}/quota_both_gemini_model.json" | STATUSLINE_CACHE_DIR="$QUOTA_CACHE_TEST_DIR" bash "$STATUSLINE" --classic >/dev/null 2>&1
+cat "${FIXTURES}/quota_both_claude_model.json" | STATUSLINE_CACHE_DIR="$QUOTA_CACHE_TEST_DIR" bash "$STATUSLINE" --classic >/dev/null 2>&1
+if [ -f "$GEMINI_WK_CACHE" ] && [ -f "$TP_WK_CACHE" ]; then
+  g_cached=$(< "$GEMINI_WK_CACHE")
+  t_cached=$(< "$TP_WK_CACHE")
+  if [[ "$g_cached" =~ ^86400:[0-9]+$ ]] && [[ "$t_cached" =~ ^172800:[0-9]+$ ]]; then
+    echo "  [PASS] Gemini and 3P quota caches are isolated ($g_cached vs $t_cached)"
+    PASSED=$((PASSED + 1))
+  else
+    echo "  [FAIL] Quota cache contents unexpected (gemini='$g_cached', 3p='$t_cached')"
+    FAILED=$((FAILED + 1))
+  fi
+else
+  echo "  [FAIL] Expected separate Gemini and 3P quota cache files in $QUOTA_CACHE_TEST_DIR"
+  FAILED=$((FAILED + 1))
+fi
+
+# 10d: Concurrent rewrites of the same quota cache remain atomic and error-free
+CONC_CACHE_DIR="$(mktemp -d)"
+conc_fail=0
+conc_pids=()
+for i in $(seq 1 16); do
+  if [ $((i % 2)) -eq 0 ]; then
+    wk_val=5913
+  else
+    wk_val=512345
+  fi
+  conc_payload="{\"agent_state\":\"idle\",\"terminal_width\":140,\"model\":{\"id\":\"gemini-2.0-flash\"},\"quota\":{\"gemini-weekly\":{\"remaining_fraction\":0.9,\"reset_in_seconds\":${wk_val}}}}"
+  (
+    printf '%s' "$conc_payload" | STATUSLINE_CACHE_DIR="$CONC_CACHE_DIR" bash "$STATUSLINE" --classic >/dev/null 2>&1
+  ) &
+  conc_pids+=($!)
+done
+for pid in "${conc_pids[@]}"; do
+  if ! wait "$pid"; then
+    conc_fail=$((conc_fail + 1))
+  fi
+done
+conc_wk_file="${CONC_CACHE_DIR}/agy_quota_gemini_wk_reset_${TEST_UID}"
+conc_wk_content=$(< "$conc_wk_file")
+conc_tmp_leftover=$(find "$CONC_CACHE_DIR" -name '*.tmp.*' | wc -l)
+if [ "$conc_fail" -eq 0 ] && [[ "$conc_wk_content" =~ ^(5913|512345):[0-9]+$ ]] && [ "$conc_tmp_leftover" -eq 0 ]; then
+  echo "  [PASS] Concurrent quota cache updates succeeded atomically with no leftover temp files ($conc_wk_content)"
+  PASSED=$((PASSED + 1))
+else
+  echo "  [FAIL] Concurrent quota cache test failed (failures=$conc_fail, content='$conc_wk_content', tmp=$conc_tmp_leftover)"
+  FAILED=$((FAILED + 1))
+fi
+rm -rf "$CONC_CACHE_DIR"
+rm -rf "$QUOTA_CACHE_TEST_DIR"
+
+# Test 11: ANSI Escape & Embedded Newline Sanitization Without Field Shifting
+echo "--- Testing ANSI & Control-Character Sanitization ---"
+san_payload='{"agent_state":"working","terminal_width":160,"model":{"display_name":"\u001b[31mEvil\u001b[0m\tModel\r\n"},"vcs":{"branch":"\u001b[1;32mfeat/clean\u001b[0m","dirty":true},"cwd":"/tmp/\u001b[33msafe-dir\u001b[0m","version":"1.2.3","cost":{"total_usd":1.23,"estimated":true}}'
+san_out=$(printf '%s' "$san_payload" | STATUSLINE_POWER_SUPPLY_DIR="$MOCK_PSY/s1" bash "$STATUSLINE" --classic 2>&1)
+san_res=$?
+san_plain=$(echo "$san_out" | strip_ansi)
+assert_exit_code "$san_res" 0 "ANSI and embedded newline payload renders without error"
+assert_contains "$san_plain" "EvilModel" "ANSI escapes and control chars are stripped from model name"
+assert_contains "$san_plain" "feat/clean*" "ANSI escapes are stripped from branch name"
+assert_contains "$san_plain" "/tmp/safe-dir" "Embedded newline in model name does not shift cwd field"
+assert_contains "$san_plain" "v1.2.3" "Embedded newline in model name does not shift version field"
+assert_contains "$san_plain" "cost ~\$1.23" "Embedded newline in model name does not shift cost field"
+
+# Test 12: Large JSON Payload Performance (guards against O(N^2) bash scans on stdin)
+echo "--- Testing Large JSON Payload Performance ---"
+if command -v python3 >/dev/null 2>&1; then
+  large_payload_file="$(mktemp)"
+  python3 -c '
+import json, sys
+payload = {
+    "agent_state": "working",
+    "terminal_width": 160,
+    "vcs": {"branch": "main", "dirty": True},
+    "model": {"id": "gemini-2.0-flash", "display_name": "Gemini 2.0 Flash"},
+    "subagents": [{"id": f"sub-{i}", "name": f"worker {i}", "prompt": "x " * 200} for i in range(600)],
+}
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(payload, f)
+' "$large_payload_file"
+  lp_start_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
+  lp_out=$(STATUSLINE_POWER_SUPPLY_DIR="$MOCK_PSY/s1" bash "$STATUSLINE" --classic < "$large_payload_file" 2>&1)
+  lp_res=$?
+  lp_end_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
+  lp_ms=$(((lp_end_ns - lp_start_ns) / 1000000))
+  rm -f "$large_payload_file"
+  lp_plain=$(echo "$lp_out" | strip_ansi)
+  assert_exit_code "$lp_res" 0 "Large ~270KB JSON payload renders cleanly"
+  assert_contains "$lp_plain" "subagents 600" "Large JSON payload preserves subagent count (600)"
+  if [ "$lp_ms" -lt 2000 ]; then
+    echo "  [PASS] Large ~270KB JSON payload completed quickly (${lp_ms}ms < 2000ms)"
+    PASSED=$((PASSED + 1))
+  else
+    echo "  [FAIL] Large ~270KB JSON payload took too long (${lp_ms}ms >= 2000ms)"
+    FAILED=$((FAILED + 1))
+  fi
+fi
+
 rm -rf "$MOCK_PSY"
+rm -rf "$TEST_CACHE_DIR"
 rm -rf "$TEST_WORKDIR"
 
 echo "============================================================"
