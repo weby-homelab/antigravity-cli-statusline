@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-10
+### Performance & Optimization
+- **Zero-Fork Bash Rendering & Direct Stdin Streaming (PR #97 by @s4c5)**:
+  - Streamed `stdin` directly into `run_with_timeout 1 jq -r` instead of buffering the full payload in a shell variable via `cat`, eliminating multi-second bash scans and `signal: killed` 5s timeouts on large session payloads.
+  - Moved ANSI CSI and control-character sanitization into the single `jq` pass (`def san`) and added a pure-Bash `sanitize_var` fallback for Git branch names, preventing embedded `\r`/`\n` from shifting parsed fields.
+  - Converted formatting helpers (`_tick_countdown_to`, `human_format_to`, `format_usd_to`, `shorten_path_to`, `visible_len_to`, `make_segment_to`, `to_ansi_color_to`, `make_badge_to`, `format_reset_time_to`, `make_quota_bar_to`, `truncate_str_to`, `calc_line1_len_to`) to write directly into caller variables via `printf -v` while keeping a `format_usd()` compatibility wrapper.
+  - Replaced external calls (`date`, `hostname`, `cat`, `basename`, `head`, `grep`, `cut`) with Bash built-ins and `/proc`/`/sys` reads, skipped `HOST_INFO` collection below 110 columns, cached Tailscale IPv4 for 60s, passed `--no-optional-locks` to Git fallbacks, gated badge construction on `SHOW_*` flags, and removed dead code.
+
+### Fixed & Hardened
+- **Quota & Tailscale Cache Hardening (PR #97 by @s4c5)**:
+  - Added atomic cache writes (`_write_cache_atomic` via `mktemp` + `mv -f`), strict regex validation, base-10 (`10#`) arithmetic, negative-elapsed self-healing, separate per-UID `gemini` / `3p` quota pool cache files, and `STATUSLINE_CACHE_DIR` override.
+  - Hardened cache reads (`_tc_file`, `ts_cache`) to verify regular non-symlink files (`-f` and `! -L`) before opening, preventing FIFO hangs on shared hosts.
+
 ## [0.3.4] - 2026-11-18
 ### Added
 - **Session Cost Telemetry Badge (`--no-cost` / `-NoCost`, Issue #94, PR #95 by @vizmoe)**:
