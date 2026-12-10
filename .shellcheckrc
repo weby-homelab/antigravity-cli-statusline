@@ -1,0 +1,4 @@
+# SC2034: variables are consumed via printf -v / sourced helpers
+# SC2154: outputs are assigned indirectly via `printf -v "$name"` in *_to helpers
+# SC2181: explicit $? checks are used intentionally
+disable=SC2034,SC2154,SC2181

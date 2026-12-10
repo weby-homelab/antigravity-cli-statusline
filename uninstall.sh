@@ -21,6 +21,7 @@ resolve_directory_path() {
   local path="$1"
   local absolute_path parent base
 
+  # shellcheck disable=SC2088  # literal tilde patterns are intended
   case "$path" in
     "~") path="$HOME" ;;
     "~/"*) path="$HOME${path:1}" ;;

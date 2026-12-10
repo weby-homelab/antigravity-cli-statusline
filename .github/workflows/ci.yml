@@ -37,7 +37,7 @@ jobs:
 
       - name: Run ShellCheck linter
         run: |
-          shellcheck -e SC2034,SC2181 statusline.sh install.sh uninstall.sh tests/*.sh || true
+          shellcheck --severity=warning statusline.sh install.sh uninstall.sh tests/*.sh
 
       - name: Make test runners executable
         run: |
