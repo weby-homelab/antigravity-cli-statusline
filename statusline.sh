@@ -31,11 +31,11 @@ SHOW_POWER=true
 for arg in "$@"; do
   case "$arg" in
     --version|-v)
-      echo "Antigravity CLI Statusline v0.3.4"
+      echo "Antigravity CLI Statusline v0.3.5"
       exit 0
       ;;
     --legend|-l|legend)
-      echo -e "\033[92m\033[1m🚀 Antigravity CLI Maximized Statusline Legend (v0.3.4)\033[0m"
+      echo -e "\033[92m\033[1m🚀 Antigravity CLI Maximized Statusline Legend (v0.3.5)\033[0m"
       echo -e "This statusline adapts dynamically to terminal width and displays high-density system & agent telemetry."
       echo -e ""
       echo -e "\033[1mLAYOUTS & AUTO-PACKING:\033[0m"
@@ -455,7 +455,7 @@ _tick_countdown_to() {
   fi
   local _tc_now_num=$(( 10#$_tc_now ))
 
-  if [ -r "$_tc_file" ]; then
+  if [ -f "$_tc_file" ] && [ ! -L "$_tc_file" ] && [ -r "$_tc_file" ]; then
     local _tc_cached=""
     IFS= read -r -d '' _tc_cached < "$_tc_file" || true
     _tc_cached="${_tc_cached%$'\n'}"
@@ -856,7 +856,7 @@ if [ "$SHOW_HOST" = "true" ] && [ "$COLS" -ge 110 ]; then
   if [ ! -d /sys/class/net ] || [ -d /sys/class/net/tailscale0 ]; then
     ts_cache="${CACHE_DIR}/agy_ts_ip_${CACHE_UID}"
     ts_hit=0
-    if [ -r "$ts_cache" ] && [[ "${NOW_EPOCH:-}" =~ ^[0-9]+$ ]]; then
+    if [ -f "$ts_cache" ] && [ ! -L "$ts_cache" ] && [ -r "$ts_cache" ] && [[ "${NOW_EPOCH:-}" =~ ^[0-9]+$ ]]; then
       ts_cached=""
       IFS= read -r ts_cached < "$ts_cache" || ts_cached=""
       if [[ "$ts_cached" =~ ^([0-9.]*):([0-9]{1,18})$ ]]; then
