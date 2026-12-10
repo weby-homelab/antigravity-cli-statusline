@@ -37,6 +37,7 @@ echo -e "${GREEN}✓ Dependencies checked.${RESET}"
 
 # 2. Setup directory
 INSTALL_DIR="${AGY_STATUSLINE_INSTALL_DIR:-$HOME/.antigravity}"
+# shellcheck disable=SC2088  # literal tilde patterns are intended
 case "$INSTALL_DIR" in
   "~")
     INSTALL_DIR="$HOME"
