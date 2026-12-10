@@ -20,9 +20,9 @@ The renderers combine Antigravity CLI payload data with local Git and operating-
 - **Workspace**: shortened working directory and branch/dirty state. Payload-supplied VCS values are used when present. If the payload has no branch, the local Git fallback checks tracked working-tree changes; its `git status --porcelain -uno` command ignores untracked files.
 - **Context and tokens**: context usage bar, percentage, used-token count, and context limit when available. If both `context_window.used_percentage` and `context_window.context_window_size` are positive, the used-token count is `round(context_window.used_percentage × context_window.context_window_size / 100)`. Otherwise, the renderer uses a positive `context_window.total_tokens`, then a positive `context_window.total_input_tokens`, and finally the sum of `context_window.total_input_tokens` and `context_window.total_output_tokens`. Both renderers can derive a missing context limit from positive used-token count and percentage; PowerShell can also derive a missing percentage from positive used count and limit. When used tokens are positive, the renderers show total input/output tokens and current-turn token counts (`turn:` requires at least 100 columns in PowerShell).
 - **Cost**: session spend in US dollars from `cost.total_usd` (with `cost.total_cost_usd` fallback), formatted as `<$0.0001`, four decimals below `$0.00995`, or two decimals at `$0.00995` and above, prefixed with `~` when `cost.estimated` is `true`, and `| sub:` breakdown when `cost.subagent_usd` is positive.
-- **Quota**: model-aware selection between Gemini and third-party quota buckets, remaining-use bars, and reset countdowns when the payload includes them. The renderer uses available buckets as a fallback when the preferred bucket is missing. Bash classifies third-party models by model ID; PowerShell checks both model ID and display name.
+- **Quota**: model-aware selection between Gemini and third-party quota buckets, remaining-use bars, and reset countdowns when the payload includes them. The renderer uses available buckets as a fallback when the preferred bucket is missing. Bash classifies third-party models by model ID and caches reset countdowns per user and per quota pool (`gemini` vs `3p`) in `STATUSLINE_CACHE_DIR` (default `/tmp`); PowerShell checks both model ID and display name and renders payload countdowns directly.
 - **Execution**: sandbox network state, artifact count for the conversation, subagent count (omitted at `0` in Bash; always shown in PowerShell unless `--no-subagents` / `-NoSubagents` is set), and running background-task count.
-- **Host**: hostname, Tailscale IPv4 address when detectable (truncated to 20 characters in Bash, 25 in PowerShell; CLI version truncated to 10 characters in Bash, 16 in PowerShell), and power or battery state when detectable. Host diagnostics in the header have a 110-column minimum. If no battery or AC status is detected on a desktop/server, the renderer may assume AC power. Linux also reports one-minute load average and RAM usage from `/proc`.
+- **Host**: hostname, Tailscale IPv4 address when detectable (hostname + IP truncated to 20 characters in Bash, 25 in PowerShell; CLI version truncated to 10 characters including the leading `v` in Bash, or 16 characters before prepending `v` in PowerShell), and power or battery state when detectable. Host diagnostics in the header have a 110-column minimum; Bash skips host and Tailscale lookups below 110 columns and caches Tailscale IPv4 for 60 seconds in `STATUSLINE_CACHE_DIR` (default `/tmp`). If no battery or AC status is detected on a desktop/server, the renderer may assume AC power. Linux also reports one-minute load average and RAM usage from `/proc`.
 
 Width thresholds are minimum eligibility gates, not guarantees that a field will be shown: the payload must contain the value, and the header must have enough remaining room for it.
 
@@ -34,13 +34,13 @@ The default mode uses 256-color ANSI styling and [Nerd Fonts 3](https://www.nerd
 
 | Terminal width | Context bar | Quota bar | Behavior |
 | :--- | :---: | :---: | :--- |
-| **235 columns or wider** | 20 segments | 15 segments | Widest labels and optional account, host, and token fields. |
+| **235 columns or wider** | 20 segments | 15 segments | Longest header labels and widest progress bars; account, host, version, and token fields also appear below 235 columns when their minimum thresholds are met. |
 | **180–234 columns** | 10 segments | 8 segments | More room for model, branch, account, and host fields. |
 | **130–179 columns** | 10 segments | 8 segments | Account fields can appear when the payload includes them. |
 | **100–129 columns** | 10 segments | 8 segments | Shorter first-row labels; host fields require 110 columns and version requires 120, subject to available room. |
 | **60–99 columns** | 10 segments | 8 segments | Shorter labels and more packed rows. |
 
-Both implementations use the same bar-length thresholds and greedy badge-packing approach, but their fields and options differ. Row count depends on the payload. Packing counts characters after removing ANSI codes, so terminals can wrap wide glyphs differently.
+Both implementations use the same bar-length thresholds and greedy badge-packing approach, but their fields and options differ. Bash clamps effective widths below 40 columns to 80; PowerShell falls back to 80 when `terminal_width` is 0 or negative. Row count depends on the payload. Packing counts characters after removing ANSI codes, so terminals can wrap wide glyphs differently.
 
 <details open>
 <summary><b>📸 Visual Screenshot Gallery Across All Terminal Widths</b></summary>
@@ -195,7 +195,7 @@ Append `--classic` (or `-Classic` on Windows) to the configured command:
 }
 ```
 
-The Bash renderer also accepts `--no-nerdfont` and `--compatibility`; PowerShell accepts `-Classic`, `-c`, `--classic`, `--no-nerdfont`, `-NoNerdFont`, `--compatibility`, and `-Compatibility`.
+The Bash renderer also accepts `--no-nerdfont` and `--compatibility`; PowerShell accepts `-Classic`, `-c`, `classic`, `--classic`, `--no-nerdfont`, `-no-nerdfont`, `-NoNerdFont`, `--compatibility`, and `-Compatibility`.
 
 ### Override the layout width
 
@@ -241,7 +241,7 @@ In the default styled mode, the statusline is organized into two primary telemet
 
 | Telemetry indicator | Bash flag | PowerShell switch | Description |
 | :--- | :--- | :--- | :--- |
-| **Context Usage Bar** | `--no-context-usage` (`--no-context`) | `-NoContextUsage` (`-NoContext`) | Suppresses context progress bar, percentage, and token counts. |
+| **Context Usage Bar** | `--no-context-usage` (`--no-context`) | `-NoContextUsage` (`-NoContext`) | Suppresses context progress bar, percentage, and context-window fraction (`used/limit`); total and turn token counts are controlled by `--no-tokens-usage` / `-NoTokensUsage`. |
 | **Token Totals** | `--no-tokens-usage` (`--no-tokens`) | `-NoTokensUsage` (`-NoTokens`) | Suppresses total session input/output and turn token deltas. |
 | **Cost** | `--no-cost` | `-NoCost` | Suppresses session spend in USD (`cost.total_usd`) and subagent spend breakdown (`cost.subagent_usd`). |
 | **System Resources** | `--no-sys` (`--no-system`, `--no-resources`) | `-NoSys` (`-NoSystem`, `-NoResources`; no effect) | Suppresses CPU load average and RAM utilization in the Linux Bash renderer. PowerShell currently renders no system-resource badge. |
@@ -285,7 +285,7 @@ Check the installed version and print the icon legend. Replace the default path 
 ~/.antigravity/statusline.sh --legend
 ```
 
-The short forms are `-v` and `-l`.
+The short forms are `-v` and `-l` (`legend` also works without dashes).
 
 ### Windows PowerShell
 
@@ -295,7 +295,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File $script -Version
 powershell -NoProfile -ExecutionPolicy Bypass -File $script -Legend
 ```
 
-The Windows renderer also accepts `--version`, `-v`, `--legend`, and `-l`.
+The Windows renderer also accepts `--version`, `-v`, `version`, `--legend`, `-l`, and `legend`.
 
 <details>
 <summary>View the graphical telemetry legend</summary>
@@ -373,6 +373,7 @@ Use these checks when the statusline does not render as expected:
 - **Live Git data is missing**: install Git and run Antigravity CLI inside a Git working tree. The renderer can still use VCS values from the payload.
 - **Windows reports an illegal path**: when editing `settings.json` manually, quote the `-File` path only when it contains spaces. The installer adds these quotes when needed, automatically trims surrounding quotes from custom install paths, and normalizes path separators.
 - **PowerShell 5.1 shows garbled characters**: preserve the UTF-8 BOM at the start of `statusline.ps1`. Use Classic mode if your terminal font lacks Nerd Font glyphs.
+- **Statusline times out (`signal: killed`) on large sessions or quota countdown drifts across models**: update to v0.3.5 or newer; Bash now streams stdin directly into `jq` with minimal process forks, isolates `gemini` and `3p` quota countdown caches, and writes cache files atomically in `STATUSLINE_CACHE_DIR` (default `/tmp`).
 - **Windows installer fails with `'#' is not recognized`**: rerun the installer from `main` (v0.3.3 or newer); `install.ps1` has been stripped of UTF-8 BOM to ensure clean `Invoke-Expression` execution.
 - **Context tokens or quota percentages mismatch in Windows PowerShell 5.1**: update to v0.3.2 or newer; parsing under comma-decimal locales was fixed in v0.3.1, and active context window token counts were harmonized with used percentages in v0.3.2.
 - **A narrow terminal adds rows**: this is expected when the available badges do not fit. Bash width overrides are documented above; PowerShell uses the width from the CLI payload.
