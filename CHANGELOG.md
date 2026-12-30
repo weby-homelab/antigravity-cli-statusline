@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-30
+### Performance & Optimization
+- **Eliminate Intermittent 5s Timeouts on Windows PowerShell 5.1 (Issue #101 reported by @srad, PR #102)**:
+  - Gated hostname and Tailscale IP lookups on `$COLS -ge 110`, replaced `Get-Command tailscale` (which triggered module auto-discovery across `$env:PSModulePath`) with a direct `PATH` scan for `tailscale.exe` (`Find-ExecutableInPath`), executed `tailscale ip -4` with `Run-WithTimeout`, and cached results for 60s (`agy_ts_ip.cache`).
+  - Consolidated the two uncached `git` subprocess spawns into a single `git --no-optional-locks -C "<dir>" status --porcelain=v2 --branch -uno` invocation with per-directory SHA-256 caching (`agy_git_<hash>.cache`, 4s TTL), stale-cache fallback on timeout, and a self-contained `Parse-GitPorcelainV2` helper (normal, dirty, detached HEAD, unborn branch).
+  - Switched stdin JSON parsing to a single pass using `System.Web.Script.Serialization.JavaScriptSerializer` on Windows PowerShell 5.1 (`MaxJsonLength = 16777216`), eliminating double `ConvertFrom-Json` overhead while keeping `Read-StatuslineInput` self-contained.
+  - Added a 30s cache for Windows power/battery status (`agy_power.cache`) to avoid cold-loading `System.Windows.Forms` and WMI on every refresh.
+  - Removed unused duplicate computations (`$TOK_DETAILS_WIDE`, `$TOK_DETAILS_MED`, `$QUOTA_FMT`) and added explicit `exit 0` (including `--version` and `--legend`).
+
+### Fixed & Hardened
+- **PowerShell Cache & Dictionary Compatibility (PR #102)**:
+  - Added `STATUSLINE_CACHE_DIR` override (default `%TEMP%\agy-statusline-cache`), `ReparsePoint` guards, and atomic temporary-file writes (`Write-CacheAtomic`).
+  - Hardened `Get-JsonProp` to use `TryGetValue` on `System.Collections.Generic.Dictionary[string, object]` and preserve single-element arrays via unary comma return (preventing PowerShell pipeline enumeration of `subagents: ["only-one"]`).
+  - Hardened `Run-WithTimeout` with `[ref]$TimedOut` and non-zero exit-code handling.
+  - Added regression coverage (`Test 13` in `tests/test_powershell_renderer.ps1` and `test_powershell_timeout_and_cache_hardening` in `tests/test_windows.py`).
+
+### CI & Hygiene
+- **Real ShellCheck Gate & `.gitignore` (PR #100)**: Made ShellCheck a failing CI gate (`--severity=warning`) and added `.gitignore`.
+
 ## [0.3.5] - 2026-12-10
 ### Performance & Optimization
 - **Zero-Fork Bash Rendering & Direct Stdin Streaming (PR #97 by @s4c5)**:
