@@ -332,6 +332,30 @@ class TestWindowsPowerShellParity(unittest.TestCase):
         self.assertIn("ICON_COST", sh_text)
         self.assertIn('if [ "$SHOW_COST" = "true" ]; then', sh_text)
 
+    def test_powershell_timeout_and_cache_hardening(self):
+        """statusline.ps1 must avoid uncached Get-Command/double-git/WinForms bottlenecks (Issue #101)."""
+        ps1_text = (REPO_ROOT / "statusline.ps1").read_text(encoding="utf-8-sig")
+
+        self.assertNotIn("Get-Command tailscale", ps1_text)
+        for required in [
+            "Find-ExecutableInPath",
+            "STATUSLINE_CACHE_DIR",
+            "--no-optional-locks",
+            "--porcelain=v2",
+            "JavaScriptSerializer",
+            "agy_ts_ip.cache",
+            "agy_power.cache",
+            "agy_git_",
+            "Parse-GitPorcelainV2",
+            "if ($SHOW_HOST -and $COLS -ge 110)",
+        ]:
+            self.assertIn(required, ps1_text, f"statusline.ps1 must contain '{required}'")
+
+        for dead_var in ["$TOK_DETAILS_WIDE", "$TOK_DETAILS_MED", "$QUOTA_FMT"]:
+            self.assertNotIn(dead_var, ps1_text, f"Unused variable '{dead_var}' should be removed")
+
+        self.assertTrue(ps1_text.rstrip().endswith("exit 0"), "statusline.ps1 must end with explicit 'exit 0'")
+
     def test_powershell_execution_and_header_collapse_parity(self):
         """When powershell or pwsh is available on Windows, execute statusline.ps1 and test runtime parity."""
         if sys.platform != "win32":

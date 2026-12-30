@@ -32,7 +32,7 @@ foreach ($arg in $args) {
     $a = if ($arg) { $arg.ToString().ToLower() } else { "" }
     if ($a -in @("--version", "-version", "-v", "version")) {
         Write-Host "Antigravity CLI Statusline v0.3.5" -ForegroundColor Green
-        exit
+        exit 0
     }
     if ($a -in @("--legend", "-legend", "-l", "legend")) {
         Write-Host "🚀 Antigravity CLI Statusline Legend (v0.3.5)" -ForegroundColor Green
@@ -74,7 +74,7 @@ foreach ($arg in $args) {
         
         Write-Host "`nTIPS:" -ForegroundColor White
         Write-Host "  Use -Classic / --classic / -c for text icons, and suppression switches (-NoCost, -NoHost, etc.) to hide components."
-        exit
+        exit 0
     }
     if ($a -in @("--classic", "-classic", "-c", "classic", "--no-nerdfont", "-no-nerdfont", "-nonerdfont", "--compatibility", "-compatibility")) {
         $USE_CLASSIC_ICONS = $true
@@ -138,6 +138,161 @@ foreach ($arg in $args) {
     }
 }
 
+# Cache & utility helpers for bounded, low-overhead Windows execution
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$script:LastParsedStatuslineData = $null
+
+function Get-EpochSeconds {
+    $epoch = New-Object System.DateTime(1970, 1, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+    return [int64][Math]::Floor(([System.DateTime]::UtcNow - $epoch).TotalSeconds)
+}
+
+function Get-StatuslineCacheDir {
+    if (-not [string]::IsNullOrWhiteSpace($env:STATUSLINE_CACHE_DIR)) {
+        $dir = $env:STATUSLINE_CACHE_DIR.TrimEnd('\', '/')
+        if ($dir) { return $dir }
+    }
+    return (Join-Path ([System.IO.Path]::GetTempPath()) "agy-statusline-cache")
+}
+
+function Test-SafeCacheFile {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Read-CacheFile {
+    param([string]$Path)
+    if (-not (Test-SafeCacheFile -Path $Path)) { return $null }
+    try {
+        return [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    } catch {
+        return $null
+    }
+}
+
+function Write-CacheAtomic {
+    param(
+        [string]$Path,
+        [string]$Content
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $tmp = "$Path.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
+    try {
+        $parent = Split-Path -Parent $Path
+        if ($parent) {
+            if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+                [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+            }
+            $parentItem = Get-Item -LiteralPath $parent -Force -ErrorAction Stop
+            if (($parentItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                return
+            }
+        }
+        [System.IO.File]::WriteAllText($tmp, $Content, $script:Utf8NoBom)
+        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+    } catch {
+        try {
+            if (Test-Path -LiteralPath $tmp) {
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+}
+
+function Find-ExecutableInPath {
+    param([string[]]$Names)
+    if (-not $env:PATH -or -not $Names) { return $null }
+    $dirs = $env:PATH.Split([char[]]@([System.IO.Path]::PathSeparator), [System.StringSplitOptions]::RemoveEmptyEntries)
+    foreach ($dir in $dirs) {
+        $cleanDir = $dir.Trim().Trim('"')
+        if (-not $cleanDir) { continue }
+        foreach ($name in $Names) {
+            try {
+                $candidate = Join-Path $cleanDir $name
+                if ([System.IO.File]::Exists($candidate)) {
+                    return $candidate
+                }
+            } catch {}
+        }
+    }
+    return $null
+}
+
+function Get-JsonProp {
+    param(
+        $Obj,
+        [string]$Key
+    )
+    if ($null -eq $Obj -or [string]::IsNullOrEmpty($Key)) { return $null }
+    $found = $false
+    $val = $null
+    if ($Obj -is [System.Collections.Generic.Dictionary[string, object]]) {
+        $found = $Obj.TryGetValue($Key, [ref]$val)
+    } elseif ($Obj -is [System.Collections.IDictionary]) {
+        if ($Obj.Contains($Key)) {
+            $val = $Obj[$Key]
+            $found = $true
+        }
+    } elseif ($Obj -isnot [string] -and $Obj.PSObject -and $Obj.PSObject.Properties) {
+        $prop = $Obj.PSObject.Properties[$Key]
+        if ($null -ne $prop) {
+            $val = $prop.Value
+            $found = $true
+        }
+    }
+    if (-not $found) { return $null }
+    if ($val -is [array] -or $val -is [System.Collections.IList]) { return ,$val }
+    return $val
+}
+
+function ConvertFrom-StatuslineJson {
+    param([string]$JsonText)
+    if ([string]::IsNullOrWhiteSpace($JsonText) -or $JsonText.Trim() -eq "{}") {
+        return @{}
+    }
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        if (-not ('System.Web.Script.Serialization.JavaScriptSerializer' -as [type])) {
+            Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+        }
+        $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+        $serializer.MaxJsonLength = 16777216
+        return $serializer.DeserializeObject($JsonText)
+    }
+    return (ConvertFrom-Json $JsonText -ErrorAction Stop)
+}
+
+function Parse-GitPorcelainV2 {
+    param([string]$Output)
+    $branch = ""
+    $dirty = $false
+    if (-not [string]::IsNullOrEmpty($Output)) {
+        foreach ($line in ($Output -split "`r?`n")) {
+            if ([string]::IsNullOrEmpty($line)) { continue }
+            if ($line.StartsWith("# branch.head ")) {
+                $rawBranch = $line.Substring(14)
+                $rawBranch = $rawBranch -replace '\x1b\[[0-9;?]*[a-zA-Z]', '' -replace '\x1b\([a-zA-Z]', '' -replace '\x1b', ''
+                $rawBranch = ($rawBranch -replace '[\x00-\x1f\x7f]', '').Trim()
+                if ($rawBranch -eq "(detached)") {
+                    $branch = "HEAD"
+                } else {
+                    $branch = $rawBranch
+                }
+            } elseif (-not $line.StartsWith("# ")) {
+                $dirty = $true
+            }
+        }
+    }
+    return @{ branch = $branch; dirty = $dirty }
+}
+
 # Console.In is synchronized and may block before ReadAsync returns a task. A
 # StreamReader over the raw stdin stream can wait asynchronously for pipe data.
 function Read-StatuslineInput {
@@ -145,6 +300,19 @@ function Read-StatuslineInput {
         [System.IO.TextReader]$Reader = $null,
         [int]$TimeoutMilliseconds = 1000
     )
+
+    $parseJson = {
+        param([string]$text)
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            if (-not ('System.Web.Script.Serialization.JavaScriptSerializer' -as [type])) {
+                Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+            }
+            $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            $ser.MaxJsonLength = 16777216
+            return $ser.DeserializeObject($text)
+        }
+        return (ConvertFrom-Json $text -ErrorAction Stop)
+    }
 
     try {
         if ($null -eq $Reader) {
@@ -189,8 +357,11 @@ function Read-StatuslineInput {
 
             if ($accumulated.StartsWith("{") -and $accumulated.EndsWith("}")) {
                 try {
-                    $null = ConvertFrom-Json $accumulated -ErrorAction Stop
-                    return $accumulated
+                    $parsed = & $parseJson $accumulated
+                    if ($parsed -is [System.Collections.IDictionary] -or ($null -ne $parsed -and $parsed -isnot [string] -and $parsed -isnot [ValueType] -and $parsed -isnot [System.Collections.IList])) {
+                        $script:LastParsedStatuslineData = $parsed
+                        return $accumulated
+                    }
                 } catch {
                     # The last brace may close an inner object; keep reading.
                 }
@@ -200,8 +371,11 @@ function Read-StatuslineInput {
         $accumulated = $sb.ToString().Trim()
         if ($accumulated.StartsWith("{") -and $accumulated.EndsWith("}")) {
             try {
-                $null = ConvertFrom-Json $accumulated -ErrorAction Stop
-                return $accumulated
+                $parsed = & $parseJson $accumulated
+                if ($parsed -is [System.Collections.IDictionary] -or ($null -ne $parsed -and $parsed -isnot [string] -and $parsed -isnot [ValueType] -and $parsed -isnot [System.Collections.IList])) {
+                    $script:LastParsedStatuslineData = $parsed
+                    return $accumulated
+                }
             } catch {}
         }
     } catch {
@@ -214,6 +388,7 @@ function Read-StatuslineInput {
 
 # Read JSON input with a bounded wait. A short delay can happen during CLI startup,
 # while an open-but-empty pipe must never block the statusline indefinitely.
+$script:LastParsedStatuslineData = $null
 if ([Console]::IsInputRedirected) {
     $inputJson = Read-StatuslineInput
 } else {
@@ -230,11 +405,15 @@ if ([Console]::IsInputRedirected) {
     }
 }
 
-# Parse JSON safely with fallback to empty object for malformed or incomplete payloads
-try {
-    $data = ConvertFrom-Json $inputJson -ErrorAction Stop
-} catch {
-    $data = ConvertFrom-Json "{}"
+# Reuse parsed object from Read-StatuslineInput (single-pass JSON parsing); fallback parse once
+if ($null -ne $script:LastParsedStatuslineData) {
+    $data = $script:LastParsedStatuslineData
+} else {
+    try {
+        $data = ConvertFrom-StatuslineJson $inputJson
+    } catch {
+        $data = @{}
+    }
 }
 
 # Helper functions for input hardening & safe type parsing
@@ -294,7 +473,8 @@ $VCS_TYPE = if ($data.vcs.type) { Sanitize-String $data.vcs.type } else { "" }
 $SANDBOX = if ($data.sandbox.enabled -ne $null) { [bool]$data.sandbox.enabled } else { $false }
 $SANDBOX_NET = if ($data.sandbox.allow_network -ne $null) { [bool]$data.sandbox.allow_network } else { $false }
 $ARTIFACTS = if ($data.artifact_count -ne $null) { Safe-Int $data.artifact_count 0 } else { 0 }
-$SUBAGENTS = if ($data.subagents -and $data.subagents.GetType().IsArray) { $data.subagents.Length } else { 0 }
+$rawSubagents = Get-JsonProp $data 'subagents'
+$SUBAGENTS = if ($null -ne $rawSubagents -and ($rawSubagents -is [array] -or $rawSubagents -is [System.Collections.IList])) { $rawSubagents.Count } else { 0 }
 $BG_TASKS = if ($data.task_count -ne $null) { Safe-Int $data.task_count 0 } else { 0 }
 $MODEL_ID = if ($data.model.id) { Sanitize-String $data.model.id } else { "" }
 $MODEL_NAME = if ($data.model.display_name) { Sanitize-String $data.model.display_name } else { "" }
@@ -315,17 +495,21 @@ $VIM_MODE = if ($data.vim -and $data.vim.mode) { Sanitize-String $data.vim.mode 
 $COST_TOTAL = -1.0
 $COST_SUBAGENT = 0.0
 $COST_ESTIMATED = $false
-if ($null -ne $data.cost -and $data.cost.PSObject -and $data.cost.PSObject.Properties) {
-    if ($data.cost.PSObject.Properties['total_usd'] -and $null -ne $data.cost.total_usd) {
-        $COST_TOTAL = Safe-Double $data.cost.total_usd -1.0
-    } elseif ($data.cost.PSObject.Properties['total_cost_usd'] -and $null -ne $data.cost.total_cost_usd) {
-        $COST_TOTAL = Safe-Double $data.cost.total_cost_usd -1.0
+$rawCost = Get-JsonProp $data 'cost'
+if ($null -ne $rawCost -and ($rawCost -is [System.Collections.IDictionary] -or ($rawCost -isnot [string] -and $rawCost.PSObject -and $rawCost.PSObject.Properties))) {
+    $rawTotalUsd = Get-JsonProp $rawCost 'total_usd'
+    $rawTotalCostUsd = Get-JsonProp $rawCost 'total_cost_usd'
+    if ($null -ne $rawTotalUsd) {
+        $COST_TOTAL = Safe-Double $rawTotalUsd -1.0
+    } elseif ($null -ne $rawTotalCostUsd) {
+        $COST_TOTAL = Safe-Double $rawTotalCostUsd -1.0
     }
-    if ($data.cost.PSObject.Properties['subagent_usd'] -and $null -ne $data.cost.subagent_usd) {
-        $COST_SUBAGENT = Safe-Double $data.cost.subagent_usd 0.0
+    $rawSubagentUsd = Get-JsonProp $rawCost 'subagent_usd'
+    if ($null -ne $rawSubagentUsd) {
+        $COST_SUBAGENT = Safe-Double $rawSubagentUsd 0.0
     }
-    if ($data.cost.PSObject.Properties['estimated'] -and $null -ne $data.cost.estimated) {
-        $estVal = $data.cost.estimated
+    $estVal = Get-JsonProp $rawCost 'estimated'
+    if ($null -ne $estVal) {
         if ($estVal -eq $true -or ($estVal -is [string] -and $estVal.Trim().ToLower() -eq "true")) {
             $COST_ESTIMATED = $true
         }
@@ -357,31 +541,46 @@ if (($CTX_LIMIT -eq 0 -or $CTX_LIMIT -eq $null) -and $CTX_USED -gt 0 -and $USED_
 $REM_PCT = if ($data.context_window.remaining_percentage -ne $null) { Safe-Double $data.context_window.remaining_percentage 100.0 } else { 100.0 }
 
 # Quotas
-$hasQuota = ($null -ne $data.quota)
-$GEMINI_5H = if ($hasQuota -and $null -ne $data.quota.'gemini-5h' -and $null -ne $data.quota.'gemini-5h'.remaining_fraction) {
-    $rf = Safe-Double $data.quota.'gemini-5h'.remaining_fraction -1.0
+$rawQuota = Get-JsonProp $data 'quota'
+$hasQuota = ($null -ne $rawQuota)
+$qGemini5h = if ($hasQuota) { Get-JsonProp $rawQuota 'gemini-5h' } else { $null }
+$qGeminiWk = if ($hasQuota) { Get-JsonProp $rawQuota 'gemini-weekly' } else { $null }
+$qTp5h = if ($hasQuota) { Get-JsonProp $rawQuota '3p-5h' } else { $null }
+$qTpWk = if ($hasQuota) { Get-JsonProp $rawQuota '3p-weekly' } else { $null }
+
+$rfGemini5h = if ($null -ne $qGemini5h) { Get-JsonProp $qGemini5h 'remaining_fraction' } else { $null }
+$GEMINI_5H = if ($null -ne $rfGemini5h) {
+    $rf = Safe-Double $rfGemini5h -1.0
     if ($rf -ge 0.0) { [Math]::Round($rf * 100, 1) } else { -1 }
 } else { -1 }
 
-$GEMINI_WK = if ($hasQuota -and $null -ne $data.quota.'gemini-weekly' -and $null -ne $data.quota.'gemini-weekly'.remaining_fraction) {
-    $rf = Safe-Double $data.quota.'gemini-weekly'.remaining_fraction -1.0
+$rfGeminiWk = if ($null -ne $qGeminiWk) { Get-JsonProp $qGeminiWk 'remaining_fraction' } else { $null }
+$GEMINI_WK = if ($null -ne $rfGeminiWk) {
+    $rf = Safe-Double $rfGeminiWk -1.0
     if ($rf -ge 0.0) { [Math]::Round($rf * 100, 1) } else { -1 }
 } else { -1 }
 
-$TP_5H = if ($hasQuota -and $null -ne $data.quota.'3p-5h' -and $null -ne $data.quota.'3p-5h'.remaining_fraction) {
-    $rf = Safe-Double $data.quota.'3p-5h'.remaining_fraction -1.0
+$rfTp5h = if ($null -ne $qTp5h) { Get-JsonProp $qTp5h 'remaining_fraction' } else { $null }
+$TP_5H = if ($null -ne $rfTp5h) {
+    $rf = Safe-Double $rfTp5h -1.0
     if ($rf -ge 0.0) { [Math]::Round($rf * 100, 1) } else { -1 }
 } else { -1 }
 
-$TP_WK = if ($hasQuota -and $null -ne $data.quota.'3p-weekly' -and $null -ne $data.quota.'3p-weekly'.remaining_fraction) {
-    $rf = Safe-Double $data.quota.'3p-weekly'.remaining_fraction -1.0
+$rfTpWk = if ($null -ne $qTpWk) { Get-JsonProp $qTpWk 'remaining_fraction' } else { $null }
+$TP_WK = if ($null -ne $rfTpWk) {
+    $rf = Safe-Double $rfTpWk -1.0
     if ($rf -ge 0.0) { [Math]::Round($rf * 100, 1) } else { -1 }
 } else { -1 }
 
-$GEMINI_5H_RESET = if ($hasQuota -and $null -ne $data.quota.'gemini-5h' -and $null -ne $data.quota.'gemini-5h'.reset_in_seconds) { Safe-Int $data.quota.'gemini-5h'.reset_in_seconds -1 } else { -1 }
-$GEMINI_WK_RESET = if ($hasQuota -and $null -ne $data.quota.'gemini-weekly' -and $null -ne $data.quota.'gemini-weekly'.reset_in_seconds) { Safe-Int $data.quota.'gemini-weekly'.reset_in_seconds -1 } else { -1 }
-$TP_5H_RESET = if ($hasQuota -and $null -ne $data.quota.'3p-5h' -and $null -ne $data.quota.'3p-5h'.reset_in_seconds) { Safe-Int $data.quota.'3p-5h'.reset_in_seconds -1 } else { -1 }
-$TP_WK_RESET = if ($hasQuota -and $null -ne $data.quota.'3p-weekly' -and $null -ne $data.quota.'3p-weekly'.reset_in_seconds) { Safe-Int $data.quota.'3p-weekly'.reset_in_seconds -1 } else { -1 }
+$rsGemini5h = if ($null -ne $qGemini5h) { Get-JsonProp $qGemini5h 'reset_in_seconds' } else { $null }
+$rsGeminiWk = if ($null -ne $qGeminiWk) { Get-JsonProp $qGeminiWk 'reset_in_seconds' } else { $null }
+$rsTp5h = if ($null -ne $qTp5h) { Get-JsonProp $qTp5h 'reset_in_seconds' } else { $null }
+$rsTpWk = if ($null -ne $qTpWk) { Get-JsonProp $qTpWk 'reset_in_seconds' } else { $null }
+
+$GEMINI_5H_RESET = if ($null -ne $rsGemini5h) { Safe-Int $rsGemini5h -1 } else { -1 }
+$GEMINI_WK_RESET = if ($null -ne $rsGeminiWk) { Safe-Int $rsGeminiWk -1 } else { -1 }
+$TP_5H_RESET = if ($null -ne $rsTp5h) { Safe-Int $rsTp5h -1 } else { -1 }
+$TP_WK_RESET = if ($null -ne $rsTpWk) { Safe-Int $rsTpWk -1 } else { -1 }
 
 # ANSI Helpers
 $ESC = [char]27
@@ -416,8 +615,10 @@ function Run-WithTimeout {
     param(
         [string]$Command,
         [string[]]$Arguments,
-        [int]$TimeoutMs = 1000
+        [int]$TimeoutMs = 1000,
+        [ref]$TimedOut = $null
     )
+    if ($null -ne $TimedOut) { $TimedOut.Value = $false }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $Command
     $psi.Arguments = $Arguments -join " "
@@ -435,8 +636,12 @@ function Run-WithTimeout {
             $errTask = $proc.StandardError.ReadToEndAsync()
             if ($proc.WaitForExit($TimeoutMs)) {
                 [System.Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), 200) | Out-Null
-                return $outTask.Result
+                if ($proc.ExitCode -eq 0) {
+                    return $outTask.Result
+                }
+                return $null
             } else {
+                if ($null -ne $TimedOut) { $TimedOut.Value = $true }
                 try { $proc.Kill() } catch {}
             }
         }
@@ -444,21 +649,69 @@ function Run-WithTimeout {
     return $null
 }
 
-# VCS detection (Fast path: prefer payload data; fallback to git probe with -uno)
+# VCS detection (Fast path: prefer payload data; fallback to single cached git status --porcelain=v2 probe)
+$CACHE_DIR = Get-StatuslineCacheDir
+$NOW_EPOCH = Get-EpochSeconds
 $GIT_DIR = if ($CWD) { $CWD } else { "." }
 if ($SHOW_BRANCH) {
     if ($VCS_BRANCH) {
         if (-not $VCS_TYPE) { $VCS_TYPE = "git" }
-    } elseif (Test-Path "$GIT_DIR") {
-        $gitBranch = Run-WithTimeout -Command "git" -Arguments @("-C", "`"$GIT_DIR`"", "rev-parse", "--abbrev-ref", "HEAD")
-        if ($gitBranch) {
-            $VCS_BRANCH = $gitBranch.Trim()
-            $VCS_TYPE = "git"
-            $status = Run-WithTimeout -Command "git" -Arguments @("-C", "`"$GIT_DIR`"", "status", "--porcelain", "-uno")
-            if ($status) {
-                $VCS_DIRTY = $true
-            } else {
+    } elseif ([System.IO.Directory]::Exists($GIT_DIR)) {
+        $gitCacheHit = $false
+        $hasStale = $false
+        $staleBranch = ""
+        $staleDirty = $false
+        $gitCacheFile = $null
+        try {
+            $fullGitDir = [System.IO.Path]::GetFullPath($GIT_DIR).ToLowerInvariant()
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try {
+                $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($fullGitDir))
+            } finally {
+                $sha.Dispose()
+            }
+            $dirHash = ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant().Substring(0, 16)
+            $gitCacheFile = Join-Path $CACHE_DIR "agy_git_${dirHash}.cache"
+            $cachedGit = Read-CacheFile -Path $gitCacheFile
+            if ($null -ne $cachedGit -and $cachedGit.Trim() -match '^([0-9]{1,18})\|([01])\|(.*)$') {
+                $cachedEpoch = [int64]$Matches[1]
+                $staleDirty = ($Matches[2] -eq "1")
+                $staleBranch = $Matches[3]
+                $hasStale = $true
+                $gitAge = $NOW_EPOCH - $cachedEpoch
+                if ($gitAge -ge 0 -and $gitAge -le 4) {
+                    $VCS_BRANCH = $staleBranch
+                    $VCS_DIRTY = $staleDirty
+                    $VCS_TYPE = if ($VCS_BRANCH) { "git" } else { "" }
+                    $gitCacheHit = $true
+                }
+            }
+        } catch {}
+
+        if (-not $gitCacheHit) {
+            $gitDirArg = $GIT_DIR.Replace('\', '/')
+            $gitTimedOut = $false
+            $gitOut = Run-WithTimeout -Command "git" -Arguments @("--no-optional-locks", "-C", "`"$gitDirArg`"", "status", "--porcelain=v2", "--branch", "-uno") -TimeoutMs 1000 -TimedOut ([ref]$gitTimedOut)
+            if ($null -ne $gitOut) {
+                $parsedGit = Parse-GitPorcelainV2 -Output $gitOut
+                $VCS_BRANCH = $parsedGit.branch
+                $VCS_DIRTY = [bool]$parsedGit.dirty
+                $VCS_TYPE = if ($VCS_BRANCH) { "git" } else { "" }
+                if ($gitCacheFile) {
+                    $dirtyFlag = if ($VCS_DIRTY) { "1" } else { "0" }
+                    Write-CacheAtomic -Path $gitCacheFile -Content "${NOW_EPOCH}|${dirtyFlag}|${VCS_BRANCH}"
+                }
+            } elseif ($gitTimedOut -and $hasStale) {
+                $VCS_BRANCH = $staleBranch
+                $VCS_DIRTY = $staleDirty
+                $VCS_TYPE = if ($VCS_BRANCH) { "git" } else { "" }
+            } elseif (-not $gitTimedOut) {
+                $VCS_BRANCH = ""
                 $VCS_DIRTY = $false
+                $VCS_TYPE = ""
+                if ($gitCacheFile) {
+                    Write-CacheAtomic -Path $gitCacheFile -Content "${NOW_EPOCH}|0|"
+                }
             }
         }
     }
@@ -645,116 +898,160 @@ if ($SHOW_ACCOUNT -and ($PLAN_TIER -or $USER_EMAIL) -and $COLS -ge 130) {
     }
 }
 
-# Hostname and Tailscale IP (>= 110 cols)
+# Hostname and Tailscale IP (>= 110 cols; Tailscale IP cached 60s without Get-Command module discovery)
 $HOST_NAME = ""
-if ($SHOW_HOST) {
-    try { $HOST_NAME = [System.Net.Dns]::GetHostName() } catch {}
-}
 $TS_IP = ""
-if ($SHOW_HOST) {
-    try {
-        if (Get-Command tailscale -ErrorAction SilentlyContinue) {
-            $tsStatus = tailscale ip -4 2>$null
-            if ($tsStatus) { $TS_IP = $tsStatus.Trim() }
-        }
-    } catch {}
-}
-
 $HOST_FMT = ""
-if ($SHOW_HOST -and $HOST_NAME -and $COLS -ge 110) {
-    $hostDetails = $HOST_NAME
-    if ($TS_IP) {
-        $hostDetails = "${HOST_NAME} (${TS_IP})"
+if ($SHOW_HOST -and $COLS -ge 110) {
+    try { $HOST_NAME = [System.Net.Dns]::GetHostName() } catch {}
+    $tsCacheFile = Join-Path $CACHE_DIR "agy_ts_ip.cache"
+    $tsCacheHit = $false
+    $cachedTs = Read-CacheFile -Path $tsCacheFile
+    if ($null -ne $cachedTs -and $cachedTs.Trim() -match '^([0-9.]*):([0-9]{1,18})$') {
+        $tsEpoch = [int64]$Matches[2]
+        $tsAge = $NOW_EPOCH - $tsEpoch
+        if ($tsAge -ge 0 -and $tsAge -le 60) {
+            $TS_IP = $Matches[1]
+            $tsCacheHit = $true
+        }
     }
-    if ($hostDetails.Length -gt 25) {
-        $hostDetails = $hostDetails.Substring(0, 22) + "..."
+    if (-not $tsCacheHit) {
+        $tsExe = Find-ExecutableInPath -Names @("tailscale.exe", "tailscale")
+        if ($tsExe) {
+            $tsOut = Run-WithTimeout -Command $tsExe -Arguments @("ip", "-4") -TimeoutMs 1000
+            if ($tsOut) {
+                $tsTrim = $tsOut.Trim()
+                if ($tsTrim -match '^(\d{1,3}(?:\.\d{1,3}){3})\b') {
+                    $TS_IP = $Matches[1]
+                }
+            }
+        }
+        Write-CacheAtomic -Path $tsCacheFile -Content "${TS_IP}:${NOW_EPOCH}"
     }
-    if ($USE_CLASSIC_ICONS) {
-        $HOST_FMT = "${FG_BRIGHT_BLUE}${hostDetails}${R}"
-    } else {
-        $HOST_FMT = "${FG_BRIGHT_BLUE}󰒋 ${hostDetails}${R}"
+    if ($HOST_NAME) {
+        $hostDetails = $HOST_NAME
+        if ($TS_IP) {
+            $hostDetails = "${HOST_NAME} (${TS_IP})"
+        }
+        if ($hostDetails.Length -gt 25) {
+            $hostDetails = $hostDetails.Substring(0, 22) + "..."
+        }
+        if ($USE_CLASSIC_ICONS) {
+            $HOST_FMT = "${FG_BRIGHT_BLUE}${hostDetails}${R}"
+        } else {
+            $HOST_FMT = "${FG_BRIGHT_BLUE}󰒋 ${hostDetails}${R}"
+        }
     }
 }
 
-# Power Status
+# Power Status (cached 30s to avoid cold-loading System.Windows.Forms on every refresh)
 $POWER_FMT = ""
 if ($SHOW_POWER) {
     try {
-        $ac_online = $null
-        $bat_cap = $null
-        $has_battery = $false
-
-        # 1. Primary: .NET SystemInformation PowerStatus (Works in Windows PowerShell 5.1 & Core on Windows)
-        try {
-            if (-not ([System.Management.Automation.PSTypeName]'System.Windows.Forms.SystemInformation').Type) {
-                Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        $pwrCacheFile = Join-Path $CACHE_DIR "agy_power.cache"
+        $pwrCacheHit = $false
+        $cachedPwr = Read-CacheFile -Path $pwrCacheFile
+        if ($null -ne $cachedPwr -and $cachedPwr.Trim() -match '^([0-9]{1,18})\|(ac|bat|none)\|([0-9]{0,3})$') {
+            $pwrEpoch = [int64]$Matches[1]
+            $pwrAge = $NOW_EPOCH - $pwrEpoch
+            if ($pwrAge -ge 0 -and $pwrAge -le 30) {
+                $pwrState = $Matches[2]
+                $pwrCap = $Matches[3]
+                if ($pwrState -eq "ac") {
+                    $POWER_FMT = (make_badge $ICON_AC "AC" "76")
+                } elseif ($pwrState -eq "bat") {
+                    $lbl = if ($pwrCap -ne "") { "${pwrCap}%" } else { "BAT" }
+                    $POWER_FMT = (make_badge $ICON_BAT $lbl "214")
+                }
+                $pwrCacheHit = $true
             }
-            if (([System.Management.Automation.PSTypeName]'System.Windows.Forms.SystemInformation').Type) {
-                $pStatus = [System.Windows.Forms.SystemInformation]::PowerStatus
-                if ($pStatus) {
-                    $lineStatus = $pStatus.PowerLineStatus.ToString()
-                    if ($lineStatus -eq "Online") {
-                        $ac_online = $true
-                    } elseif ($lineStatus -eq "Offline") {
-                        $ac_online = $false
-                    }
-                    $chargeStatus = $pStatus.BatteryChargeStatus
-                    if (-not $chargeStatus.HasFlag([System.Windows.Forms.BatteryChargeStatus]::NoSystemBattery)) {
-                        $has_battery = $true
-                        $pct = [int][Math]::Round($pStatus.BatteryLifePercent * 100)
-                        if ($pct -ge 0 -and $pct -le 100) {
-                            $bat_cap = $pct
+        }
+
+        if (-not $pwrCacheHit) {
+            $ac_online = $null
+            $bat_cap = $null
+            $has_battery = $false
+
+            # 1. Primary: .NET SystemInformation PowerStatus (Works in Windows PowerShell 5.1 & Core on Windows)
+            try {
+                if (-not ([System.Management.Automation.PSTypeName]'System.Windows.Forms.SystemInformation').Type) {
+                    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+                }
+                if (([System.Management.Automation.PSTypeName]'System.Windows.Forms.SystemInformation').Type) {
+                    $pStatus = [System.Windows.Forms.SystemInformation]::PowerStatus
+                    if ($pStatus) {
+                        $lineStatus = $pStatus.PowerLineStatus.ToString()
+                        if ($lineStatus -eq "Online") {
+                            $ac_online = $true
+                        } elseif ($lineStatus -eq "Offline") {
+                            $ac_online = $false
+                        }
+                        $chargeStatus = $pStatus.BatteryChargeStatus
+                        if (-not $chargeStatus.HasFlag([System.Windows.Forms.BatteryChargeStatus]::NoSystemBattery)) {
+                            $has_battery = $true
+                            $pct = [int][Math]::Round($pStatus.BatteryLifePercent * 100)
+                            if ($pct -ge 0 -and $pct -le 100) {
+                                $bat_cap = $pct
+                            }
                         }
                     }
                 }
+            } catch {}
+
+            # 2. Secondary fallback: root/wmi:BatteryStatus (AC line online check)
+            if ($ac_online -eq $null) {
+                try {
+                    $wmiBat = Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue
+                    if ($wmiBat) {
+                        $firstBat = if ($wmiBat -is [array]) { $wmiBat[0] } else { $wmiBat }
+                        if ($firstBat.PowerOnline -ne $null) {
+                            $ac_online = [bool]$firstBat.PowerOnline
+                            $has_battery = $true
+                        }
+                    }
+                } catch {}
             }
-        } catch {}
 
-        # 2. Secondary fallback: root/wmi:BatteryStatus (AC line online check)
-        if ($ac_online -eq $null) {
-            try {
-                $wmiBat = Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus -ErrorAction SilentlyContinue
-                if ($wmiBat) {
-                    $firstBat = if ($wmiBat -is [array]) { $wmiBat[0] } else { $wmiBat }
-                    if ($firstBat.PowerOnline -ne $null) {
-                        $ac_online = [bool]$firstBat.PowerOnline
+            # 3. Tertiary fallback: Win32_Battery
+            if ($ac_online -eq $null) {
+                try {
+                    $win32Bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue
+                    if ($win32Bat) {
                         $has_battery = $true
+                        $bObj = if ($win32Bat -is [array]) { $win32Bat[0] } else { $win32Bat }
+                        $st = [int]$bObj.BatteryStatus
+                        if ($bObj.EstimatedChargeRemaining -ne $null) {
+                            $bat_cap = [int]$bObj.EstimatedChargeRemaining
+                        }
+                        # 3=Fully Charged, 6,7,8,9=Charging -> AC Online
+                        if ($st -in 3, 6, 7, 8, 9) {
+                            $ac_online = $true
+                        } elseif ($st -in 1, 2, 4, 5) {
+                            $ac_online = $false
+                        }
                     }
+                } catch {}
+            }
+
+            # Desktop PC without battery
+            if ($ac_online -eq $null -and -not $has_battery) {
+                $ac_online = $true
+            }
+
+            $cacheState = "none"
+            $cacheCap = ""
+            if ($ac_online -eq $true) {
+                $POWER_FMT = (make_badge $ICON_AC "AC" "76")
+                $cacheState = "ac"
+            } elseif ($has_battery -or $ac_online -eq $false) {
+                $lbl = if ($bat_cap -ne $null -and $bat_cap -ge 0) { "${bat_cap}%" } else { "BAT" }
+                $POWER_FMT = (make_badge $ICON_BAT $lbl "214")
+                $cacheState = "bat"
+                if ($bat_cap -ne $null -and $bat_cap -ge 0 -and $bat_cap -le 100) {
+                    $cacheCap = "$bat_cap"
                 }
-            } catch {}
-        }
-
-        # 3. Tertiary fallback: Win32_Battery
-        if ($ac_online -eq $null) {
-            try {
-                $win32Bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue
-                if ($win32Bat) {
-                    $has_battery = $true
-                    $bObj = if ($win32Bat -is [array]) { $win32Bat[0] } else { $win32Bat }
-                    $st = [int]$bObj.BatteryStatus
-                    if ($bObj.EstimatedChargeRemaining -ne $null) {
-                        $bat_cap = [int]$bObj.EstimatedChargeRemaining
-                    }
-                    # 3=Fully Charged, 6,7,8,9=Charging -> AC Online
-                    if ($st -in 3, 6, 7, 8, 9) {
-                        $ac_online = $true
-                    } elseif ($st -in 1, 2, 4, 5) {
-                        $ac_online = $false
-                    }
-                }
-            } catch {}
-        }
-
-        # Desktop PC without battery
-        if ($ac_online -eq $null -and -not $has_battery) {
-            $ac_online = $true
-        }
-
-        if ($ac_online -eq $true) {
-            $POWER_FMT = (make_badge $ICON_AC "AC" "76")
-        } elseif ($has_battery -or $ac_online -eq $false) {
-            $lbl = if ($bat_cap -ne $null -and $bat_cap -ge 0) { "${bat_cap}%" } else { "BAT" }
-            $POWER_FMT = (make_badge $ICON_BAT $lbl "214")
+            }
+            Write-CacheAtomic -Path $pwrCacheFile -Content "${NOW_EPOCH}|${cacheState}|${cacheCap}"
         }
     } catch {}
 }
@@ -948,22 +1245,6 @@ if ($SHOW_CONV -and $CONV_ID -and $COLS -ge 80) {
     }
 }
 
-$TOK_DETAILS_WIDE = ""
-$TOK_DETAILS_MED = ""
-if ($CTX_USED -gt 0) {
-    $turnStr = ""
-    if (($TURN_INPUT_TOKENS -gt 0 -or $TURN_OUTPUT_TOKENS -gt 0) -and $COLS -ge 100) {
-        $turnStr = " | turn: +${TURN_INPUT_FMT}/${TURN_OUTPUT_FMT}"
-    }
-    if ($USE_CLASSIC_ICONS) {
-        $TOK_DETAILS_WIDE = " (${CTX_USED_FMT}/${CTX_LIMIT_FMT})${DOT_L2}(total: ${INPUT_TOK_FMT}/${OUTPUT_TOK_FMT}${turnStr})"
-        $TOK_DETAILS_MED = " (${CTX_USED_FMT}/${CTX_LIMIT_FMT})"
-    } else {
-        $TOK_DETAILS_WIDE = " (${CTX_USED_FMT}/${CTX_LIMIT_FMT})${DOT_L2}${FG_YELLOW}${ICON_TOK_SUM} ${R} (total: ${INPUT_TOK_FMT}/${OUTPUT_TOK_FMT}${turnStr})"
-        $TOK_DETAILS_MED = " (${CTX_USED_FMT}/${CTX_LIMIT_FMT})"
-    }
-}
-
 # Quota bars
 function format_reset_time($sec) {
     if ($sec -eq $null -or $sec -le 0) { return "" }
@@ -1090,11 +1371,6 @@ if ($is3P) {
     }
 }
 
-$QUOTA_FMT = ""
-if (($Q_5H -ne $null -and $Q_5H -ne -1) -or ($Q_WK -ne $null -and $Q_WK -ne -1)) {
-    $QUOTA_FMT = "$((make_quota_bar $Q_5H "5H" $FG_BRIGHT_CYAN $Q_5H_R)) $((make_quota_bar $Q_WK "7D" $FG_BRIGHT_MAGENTA $Q_WK_R))"
-}
-
 # Right-align helper
 function print_right_aligned($left, $right, $total_cols) {
     $left_vis = visible_len $left
@@ -1207,3 +1483,5 @@ if ($USE_CLASSIC_ICONS) {
         }
     }
 }
+
+exit 0
