@@ -435,6 +435,16 @@ try {
     Assert-Condition ($widePlain -match "5H" -and $widePlain -match "75%" -and $widePlain -match "1h") "Single-pass JSON parser preserves hyphenated quota keys"
     Assert-Condition ($widePlain -match "READY") "Non-git directory exits cleanly and renders READY"
 
+    $oneSubPayload = @{
+        agent_state = "idle"
+        terminal_width = 150
+        cwd = $tempNonGitDir
+        subagents = @("only-one")
+    } | ConvertTo-Json -Compress -Depth 4
+    $oneSubOut = Invoke-StatuslineProcess -Payload $oneSubPayload -Arguments @("--classic") -EnvironmentOverrides $envOverrides
+    $oneSubPlain = $oneSubOut -replace '\x1b\[[0-9;?]*[a-zA-Z]', ''
+    Assert-Condition ($oneSubPlain -match "subagents\s+1") "Get-JsonProp preserves single-element subagents array count"
+
     $narrowPayload = @{
         agent_state = "idle"
         terminal_width = 100

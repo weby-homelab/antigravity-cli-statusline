@@ -232,20 +232,25 @@ function Get-JsonProp {
         [string]$Key
     )
     if ($null -eq $Obj -or [string]::IsNullOrEmpty($Key)) { return $null }
+    $found = $false
+    $val = $null
     if ($Obj -is [System.Collections.Generic.Dictionary[string, object]]) {
-        $val = $null
-        if ($Obj.TryGetValue($Key, [ref]$val)) { return $val }
-        return $null
-    }
-    if ($Obj -is [System.Collections.IDictionary]) {
-        if ($Obj.Contains($Key)) { return $Obj[$Key] }
-        return $null
-    }
-    if ($Obj -isnot [string] -and $Obj.PSObject -and $Obj.PSObject.Properties) {
+        $found = $Obj.TryGetValue($Key, [ref]$val)
+    } elseif ($Obj -is [System.Collections.IDictionary]) {
+        if ($Obj.Contains($Key)) {
+            $val = $Obj[$Key]
+            $found = $true
+        }
+    } elseif ($Obj -isnot [string] -and $Obj.PSObject -and $Obj.PSObject.Properties) {
         $prop = $Obj.PSObject.Properties[$Key]
-        if ($null -ne $prop) { return $prop.Value }
+        if ($null -ne $prop) {
+            $val = $prop.Value
+            $found = $true
+        }
     }
-    return $null
+    if (-not $found) { return $null }
+    if ($val -is [array] -or $val -is [System.Collections.IList]) { return ,$val }
+    return $val
 }
 
 function ConvertFrom-StatuslineJson {
