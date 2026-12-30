@@ -232,6 +232,11 @@ function Get-JsonProp {
         [string]$Key
     )
     if ($null -eq $Obj -or [string]::IsNullOrEmpty($Key)) { return $null }
+    if ($Obj -is [System.Collections.Generic.Dictionary[string, object]]) {
+        $val = $null
+        if ($Obj.TryGetValue($Key, [ref]$val)) { return $val }
+        return $null
+    }
     if ($Obj -is [System.Collections.IDictionary]) {
         if ($Obj.Contains($Key)) { return $Obj[$Key] }
         return $null
@@ -463,7 +468,8 @@ $VCS_TYPE = if ($data.vcs.type) { Sanitize-String $data.vcs.type } else { "" }
 $SANDBOX = if ($data.sandbox.enabled -ne $null) { [bool]$data.sandbox.enabled } else { $false }
 $SANDBOX_NET = if ($data.sandbox.allow_network -ne $null) { [bool]$data.sandbox.allow_network } else { $false }
 $ARTIFACTS = if ($data.artifact_count -ne $null) { Safe-Int $data.artifact_count 0 } else { 0 }
-$SUBAGENTS = if ($null -ne $data.subagents -and ($data.subagents -is [array] -or $data.subagents -is [System.Collections.IList])) { $data.subagents.Count } else { 0 }
+$rawSubagents = Get-JsonProp $data 'subagents'
+$SUBAGENTS = if ($null -ne $rawSubagents -and ($rawSubagents -is [array] -or $rawSubagents -is [System.Collections.IList])) { $rawSubagents.Count } else { 0 }
 $BG_TASKS = if ($data.task_count -ne $null) { Safe-Int $data.task_count 0 } else { 0 }
 $MODEL_ID = if ($data.model.id) { Sanitize-String $data.model.id } else { "" }
 $MODEL_NAME = if ($data.model.display_name) { Sanitize-String $data.model.display_name } else { "" }
@@ -484,19 +490,20 @@ $VIM_MODE = if ($data.vim -and $data.vim.mode) { Sanitize-String $data.vim.mode 
 $COST_TOTAL = -1.0
 $COST_SUBAGENT = 0.0
 $COST_ESTIMATED = $false
-if ($null -ne $data.cost -and ($data.cost -is [System.Collections.IDictionary] -or ($data.cost -isnot [string] -and $data.cost.PSObject -and $data.cost.PSObject.Properties))) {
-    $rawTotalUsd = Get-JsonProp $data.cost 'total_usd'
-    $rawTotalCostUsd = Get-JsonProp $data.cost 'total_cost_usd'
+$rawCost = Get-JsonProp $data 'cost'
+if ($null -ne $rawCost -and ($rawCost -is [System.Collections.IDictionary] -or ($rawCost -isnot [string] -and $rawCost.PSObject -and $rawCost.PSObject.Properties))) {
+    $rawTotalUsd = Get-JsonProp $rawCost 'total_usd'
+    $rawTotalCostUsd = Get-JsonProp $rawCost 'total_cost_usd'
     if ($null -ne $rawTotalUsd) {
         $COST_TOTAL = Safe-Double $rawTotalUsd -1.0
     } elseif ($null -ne $rawTotalCostUsd) {
         $COST_TOTAL = Safe-Double $rawTotalCostUsd -1.0
     }
-    $rawSubagentUsd = Get-JsonProp $data.cost 'subagent_usd'
+    $rawSubagentUsd = Get-JsonProp $rawCost 'subagent_usd'
     if ($null -ne $rawSubagentUsd) {
         $COST_SUBAGENT = Safe-Double $rawSubagentUsd 0.0
     }
-    $estVal = Get-JsonProp $data.cost 'estimated'
+    $estVal = Get-JsonProp $rawCost 'estimated'
     if ($null -ne $estVal) {
         if ($estVal -eq $true -or ($estVal -is [string] -and $estVal.Trim().ToLower() -eq "true")) {
             $COST_ESTIMATED = $true
@@ -529,11 +536,12 @@ if (($CTX_LIMIT -eq 0 -or $CTX_LIMIT -eq $null) -and $CTX_USED -gt 0 -and $USED_
 $REM_PCT = if ($data.context_window.remaining_percentage -ne $null) { Safe-Double $data.context_window.remaining_percentage 100.0 } else { 100.0 }
 
 # Quotas
-$hasQuota = ($null -ne $data.quota)
-$qGemini5h = if ($hasQuota) { Get-JsonProp $data.quota 'gemini-5h' } else { $null }
-$qGeminiWk = if ($hasQuota) { Get-JsonProp $data.quota 'gemini-weekly' } else { $null }
-$qTp5h = if ($hasQuota) { Get-JsonProp $data.quota '3p-5h' } else { $null }
-$qTpWk = if ($hasQuota) { Get-JsonProp $data.quota '3p-weekly' } else { $null }
+$rawQuota = Get-JsonProp $data 'quota'
+$hasQuota = ($null -ne $rawQuota)
+$qGemini5h = if ($hasQuota) { Get-JsonProp $rawQuota 'gemini-5h' } else { $null }
+$qGeminiWk = if ($hasQuota) { Get-JsonProp $rawQuota 'gemini-weekly' } else { $null }
+$qTp5h = if ($hasQuota) { Get-JsonProp $rawQuota '3p-5h' } else { $null }
+$qTpWk = if ($hasQuota) { Get-JsonProp $rawQuota '3p-weekly' } else { $null }
 
 $rfGemini5h = if ($null -ne $qGemini5h) { Get-JsonProp $qGemini5h 'remaining_fraction' } else { $null }
 $GEMINI_5H = if ($null -ne $rfGemini5h) {

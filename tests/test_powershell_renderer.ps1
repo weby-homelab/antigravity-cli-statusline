@@ -425,14 +425,15 @@ try {
     } | ConvertTo-Json -Compress -Depth 6
 
     $wideOut = Invoke-StatuslineProcess -Payload $cachePayload -Arguments @("--classic") -EnvironmentOverrides $envOverrides
+    $widePlain = $wideOut -replace '\x1b\[[0-9;?]*[a-zA-Z]', ''
     if ($expectedHost) {
-        Assert-Condition ($wideOut -match [regex]::Escape($expectedHost)) "Cached Tailscale IP renders in host badge at width 150"
+        Assert-Condition ($widePlain -match [regex]::Escape($expectedHost)) "Cached Tailscale IP renders in host badge at width 150"
     }
-    Assert-Condition ($wideOut -match "67%") "Cached battery power status renders 67% without WinForms load"
-    Assert-Condition ($wideOut -match "subagents\s+2") "Single-pass JSON parser preserves subagents array count"
-    Assert-Condition ($wideOut -match '\$0\.42 \| sub: \$0\.13') "Single-pass JSON parser preserves cost object fields"
-    Assert-Condition ($wideOut -match "5H" -and $wideOut -match "75%" -and $wideOut -match "1h") "Single-pass JSON parser preserves hyphenated quota keys"
-    Assert-Condition ($wideOut -match "READY") "Non-git directory exits cleanly and renders READY"
+    Assert-Condition ($widePlain -match "67%") "Cached battery power status renders 67% without WinForms load"
+    Assert-Condition ($widePlain -match "subagents\s+2") "Single-pass JSON parser preserves subagents array count"
+    Assert-Condition ($widePlain -match '\$0\.42 \| sub: \$0\.13') "Single-pass JSON parser preserves cost object fields"
+    Assert-Condition ($widePlain -match "5H" -and $widePlain -match "75%" -and $widePlain -match "1h") "Single-pass JSON parser preserves hyphenated quota keys"
+    Assert-Condition ($widePlain -match "READY") "Non-git directory exits cleanly and renders READY"
 
     $narrowPayload = @{
         agent_state = "idle"
