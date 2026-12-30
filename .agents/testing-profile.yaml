@@ -1,0 +1,147 @@
+schema_version: 1
+project_id: antigravity-cli-statusline
+description: "Cross-platform Antigravity CLI statusline (Bash/POSIX + Windows PowerShell 5.1/pwsh + Python parity tests)"
+
+languages:
+  - bash
+  - powershell
+  - python
+
+test_runners:
+  - name: bash_tests
+    command: ["bash", "tests/run_all.sh"]
+    config_file: tests/run_all.sh
+  - name: pwsh_tests
+    command: ["pwsh", "-NoProfile", "-File"]
+    config_file: tests/test_powershell_renderer.ps1
+  - name: unittest
+    command: ["python3", "-m", "unittest"]
+    config_file: tests/test_windows.py
+
+source_roots:
+  - "."
+
+test_roots:
+  - tests
+
+doc_roots:
+  - README.md
+  - CHANGELOG.md
+  - screenshots
+
+dependency_mappings:
+  - pattern: "statusline.sh"
+    tests: ["tests/test_bash_renderer.sh", "tests/test_subagent_cache.sh", "tests/test_timeout.sh"]
+    tier: T3
+    reason: "Bash statusline renderer, cache, and timeout behavior"
+  - pattern: "install.sh"
+    tests: ["tests/test_install_bash.sh"]
+    tier: T3
+    reason: "POSIX installer/uninstaller behavior"
+  - pattern: "uninstall.sh"
+    tests: ["tests/test_install_bash.sh"]
+    tier: T3
+    reason: "POSIX uninstaller behavior"
+  - pattern: "statusline.ps1"
+    tests: ["tests/test_powershell_renderer.ps1", "tests/test_windows.py"]
+    tier: T3
+    reason: "Windows PowerShell 5.1/pwsh renderer and parity suite"
+  - pattern: "install.ps1"
+    tests: ["tests/test_windows.py"]
+    tier: T3
+    reason: "Windows installer parity tests"
+  - pattern: "uninstall.ps1"
+    tests: ["tests/test_windows.py"]
+    tier: T3
+    reason: "Windows uninstaller parity tests"
+
+critical_invariants:
+  - id: INV-01
+    statement: "statusline.ps1 stays compatible with Windows PowerShell 5.1 (Dictionary TryGetValue, single-element arrays)"
+    source: "tests/test_powershell_renderer.ps1"
+    protecting_tests: ["tests/test_powershell_renderer.ps1", "tests/test_windows.py"]
+  - id: INV-02
+    statement: "Shell scripts pass bash -n and shellcheck --severity=warning"
+    source: ".github/workflows/ci.yml"
+    protecting_tests: ["tests/run_all.sh"]
+
+commands:
+  static_checks:
+    - name: shellcheck
+      argv:
+        - shellcheck
+        - --severity=warning
+        - statusline.sh
+        - install.sh
+        - uninstall.sh
+        - tests/run_all.sh
+        - tests/test_bash_renderer.sh
+        - tests/test_install_bash.sh
+        - tests/test_subagent_cache.sh
+        - tests/test_timeout.sh
+  focused_template: ["bash", "{target}"]
+  doc_checks:
+    - name: diff_check
+      argv: ["git", "diff", "--check"]
+  integration_checks: []
+  full_regression:
+    - name: bash_all
+      argv: ["bash", "tests/run_all.sh"]
+    - name: pwsh_all
+      argv: ["pwsh", "-NoProfile", "-File", "tests/test_powershell_renderer.ps1"]
+    - name: windows_parity
+      argv: ["python3", "-m", "unittest", "tests/test_windows.py"]
+  release_gates:
+    - name: shellcheck
+      argv:
+        - shellcheck
+        - --severity=warning
+        - statusline.sh
+        - install.sh
+        - uninstall.sh
+        - tests/run_all.sh
+        - tests/test_bash_renderer.sh
+        - tests/test_install_bash.sh
+        - tests/test_subagent_cache.sh
+        - tests/test_timeout.sh
+    - name: bash_all
+      argv: ["bash", "tests/run_all.sh"]
+    - name: pwsh_all
+      argv: ["pwsh", "-NoProfile", "-File", "tests/test_powershell_renderer.ps1"]
+    - name: windows_parity
+      argv: ["python3", "-m", "unittest", "tests/test_windows.py"]
+  scheduled_checks: []
+
+mandatory_gates:
+  coverage_floor: 0
+  warnings_as_errors: false
+  require_ci: true
+  continue_on_error: false
+  required_checks:
+    - shellcheck
+    - bash_all
+    - pwsh_all
+    - windows_parity
+
+global_invalidation_triggers:
+  - .github/workflows/ci.yml
+  - .shellcheckrc
+  - tests/run_all.sh
+  - tests/fixtures/*
+
+performance_budgets:
+  mode: informational
+  static_s: 10
+  focused_s: 10
+  domain_unit_s: 30
+  pr_wall_s: 300
+
+evidence_requirements:
+  - exact_command
+  - working_directory
+  - exit_code
+  - duration_s
+  - counts_summary
+
+unsupported_components:
+  - "Windows PowerShell 5.1 AST/unit checks require windows-latest CI runner"
